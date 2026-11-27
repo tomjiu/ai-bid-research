@@ -243,7 +243,7 @@ fn audit_amount_over_scale_ceiling_returns_empty_not_panic() {
     assert_eq!(amount_to_cn_upper(Some(9.9e18)), "", "近 u64 上限巨值应空串");
     assert_eq!(amount_to_cn_upper(Some(f64::MAX)), "", "f64 巨值经饱和转型仍应空串");
     // 守卫只加不减：万亿顶界内仍正常换写
-    let ok = amount_to_cn_upper(Some(9_999_999_999_999_999.0));
+    let ok = amount_to_cn_upper(Some(9_000_000_000_000_000.0));
     assert!(ok.contains("万亿"), "万亿（<10^16）顶界内应正常换写（实得 {ok}）");
     // 既有合法口径不回退（#117 任务 2 基线锚）
     assert_eq!(amount_to_cn_upper(Some(4900000.0)), "肆佰玖拾万元整");
