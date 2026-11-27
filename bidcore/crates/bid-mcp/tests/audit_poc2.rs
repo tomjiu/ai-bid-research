@@ -242,8 +242,9 @@ fn fixtures() -> PathBuf {
 /// 期望的正确行为：零块文件无块可标，应干净拒。
 #[test]
 fn audit_poc_marks_on_zero_block_file_must_be_rejected() {
-    // 真实可达链（不直改状态机）：create → import（推进 FilesImported——
-    // submit_block_marks 的相位窗口）→ 补零块件 → 提交无界 mark。
+    // 真实可达链（不直改状态机/不直写库）：create → import 零块件
+    // （推进 FilesImported——submit_block_marks 的相位窗 + parsed 面）→
+    // 提交无界 mark。
     let ws = std::env::temp_dir().join(format!(
         "bid-audit2-marks0-{}-{}",
         std::process::id(),
@@ -253,7 +254,7 @@ fn audit_poc_marks_on_zero_block_file_must_be_rejected() {
             .as_nanos(),
     ));
     std::fs::create_dir_all(&ws).unwrap();
-    let mut svc = BidService::open(&ws).expect("打开工作区").with_fs_root(fixtures());
+    let mut svc = BidService::open(&ws).expect("打开工作区");
     let pid = ok_result(call(&mut svc, "create_bid_project", json!({
         "name": "#审计二轮 marks", "bid_deadline": "2026-12-31", "mode": "明标",
         "external_key": "audit2-marks0"
@@ -261,37 +262,21 @@ fn audit_poc_marks_on_zero_block_file_must_be_rejected() {
     .as_str()
     .unwrap()
     .to_string();
-    let main = fixtures().join("A-招标文件.docx");
-    let _ = ok_result(call(&mut svc, "import_tender_files", json!({
+    // 零块件（真实可达状态：空文本文件 → 0 块；空白扫描 PDF 同态——
+    // service.rs ocr_blank_scan_warning 明示 chunks==0 是真实状态）
+    let empty = ws.join("B-零块件.txt");
+    std::fs::write(&empty, "").unwrap();
+    let out = ok_result(call(&mut svc, "import_tender_files", json!({
         "project_id": pid,
         "files": [{
-            "upload_ref": main.to_string_lossy(),
-            "filename": "A-招标文件.docx",
+            "upload_ref": empty.to_string_lossy(),
+            "filename": "B-零块件.txt",
             "kind": "招标文件"
         }]
     })));
-    // 零块「招标文件」（真实可达状态：空 docx / 零产出空白扫描 PDF——
-    // service.rs ocr_blank_scan_warning 明示 chunks==0 是真实状态）
-    svc.store_mut()
-        .upsert_file(
-            "B-零块件.docx",
-            "招标文件",
-            "sha-zero-audit2",
-            0,
-            0,
-            0,
-            0,
-            ParseStatus::Ok,
-            "",
-        )
-        .unwrap();
-    let file_id = svc
-        .store()
-        .files()
-        .iter()
-        .find(|f| f.name == "B-零块件.docx")
-        .map(|f| f.id.clone())
-        .expect("零块件应在库内");
+    let total = out["per_file"][0]["chunks"].as_u64().unwrap_or_default();
+    assert_eq!(total, 0, "夹具需零块件（实得 {total} 块）");
+    let file_id = out["file_ids"][0].as_str().expect("file id").to_string();
     let reply = call(&mut svc, "submit_block_marks", json!({
         "project_id": pid,
         "file_id": file_id,
