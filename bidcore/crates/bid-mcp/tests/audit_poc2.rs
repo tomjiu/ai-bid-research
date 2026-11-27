@@ -257,7 +257,7 @@ fn audit_poc_marks_on_zero_block_file_must_be_rejected() {
     let pid = ok_result(call(&mut svc, "create_bid_project", json!({
         "name": "#审计二轮 marks", "bid_deadline": "2026-12-31", "mode": "明标",
         "external_key": "audit2-marks0"
-    })))"project_id"]
+    })))["project_id"]
     .as_str()
     .unwrap()
     .to_string();
