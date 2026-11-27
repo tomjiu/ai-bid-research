@@ -262,15 +262,21 @@ fn audit_poc_marks_on_zero_block_file_must_be_rejected() {
     .as_str()
     .unwrap()
     .to_string();
-    // 零块件（真实可达状态：空文本文件 → 0 块；空白扫描 PDF 同态——
-    // service.rs ocr_blank_scan_warning 明示 chunks==0 是真实状态）
-    let empty = ws.join("B-零块件.txt");
-    std::fs::write(&empty, "").unwrap();
+    // 零块件（真实可达状态：无段落空 docx → 0 块；空白扫描 PDF 同态——
+    // service.rs ocr_blank_scan_warning 明示 chunks==0 是真实状态）。
+    // docx-rs 合成造件（#145 任务 2 同款先例——零段落即零块）。
+    let empty = ws.join("B-零块件.docx");
+    {
+        use docx_rs::Docx;
+        let docx = Docx::new();
+        let mut f = std::fs::File::create(&empty).expect("建空 docx");
+        docx.pack(&mut f).expect("写空 docx");
+    }
     let out = ok_result(call(&mut svc, "import_tender_files", json!({
         "project_id": pid,
         "files": [{
             "upload_ref": empty.to_string_lossy(),
-            "filename": "B-零块件.txt",
+            "filename": "B-零块件.docx",
             "kind": "招标文件"
         }]
     })));
