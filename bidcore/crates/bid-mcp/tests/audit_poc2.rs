@@ -229,6 +229,11 @@ fn export(svc: &mut BidService, pid: &str) -> ToolReply {
     }))
 }
 
+fn fixtures() -> PathBuf {
+    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../fixtures/corpus-A/files");
+    std::fs::canonicalize(&p).unwrap_or(p)
+}
+
 // ---------------------------------------------------------------- POC-3（F3）marks 无界落库
 
 /// 零块文件上提交 `to=u64::MAX` 的 mark：修前 `validate_marks` 的
@@ -237,14 +242,41 @@ fn export(svc: &mut BidService, pid: &str) -> ToolReply {
 /// 期望的正确行为：零块文件无块可标，应干净拒。
 #[test]
 fn audit_poc_marks_on_zero_block_file_must_be_rejected() {
-    let (mut svc, pid, dir, _leaf) = drafted("marks0");
+    // 真实可达链（不直改状态机）：create → import（推进 FilesImported——
+    // submit_block_marks 的相位窗口）→ 补零块件 → 提交无界 mark。
+    let ws = std::env::temp_dir().join(format!(
+        "bid-audit2-marks0-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
+    ));
+    std::fs::create_dir_all(&ws).unwrap();
+    let mut svc = BidService::open(&ws).expect("打开工作区").with_fs_root(fixtures());
+    let pid = ok_result(call(&mut svc, "create_bid_project", json!({
+        "name": "#审计二轮 marks", "bid_deadline": "2026-12-31", "mode": "明标",
+        "external_key": "audit2-marks0"
+    })))"project_id"]
+    .as_str()
+    .unwrap()
+    .to_string();
+    let main = fixtures().join("A-招标文件.docx");
+    let _ = ok_result(call(&mut svc, "import_tender_files", json!({
+        "project_id": pid,
+        "files": [{
+            "upload_ref": main.to_string_lossy(),
+            "filename": "A-招标文件.docx",
+            "kind": "招标文件"
+        }]
+    })));
     // 零块「招标文件」（真实可达状态：空 docx / 零产出空白扫描 PDF——
     // service.rs ocr_blank_scan_warning 明示 chunks==0 是真实状态）
     svc.store_mut()
         .upsert_file(
             "B-零块件.docx",
             "招标文件",
-            "sha-zero",
+            "sha-zero-audit2",
             0,
             0,
             0,
@@ -283,6 +315,7 @@ fn audit_poc_marks_on_zero_block_file_must_be_rejected() {
 #[test]
 fn audit_poc_bid_amount_overflow_scale_must_be_rejected() {
     let (mut svc, pid, _dir, _leaf) = drafted("amount1e16");
+    pass_pre_export_confirm(&mut svc); // 改稿人工重审（同 #224 场景——人工批准 ≠ 质量复算）
     let mut prof = profile();
     // 一亿亿元（1e16）——非正常投标金额（万亿已是业务顶界），修前：
     // 分段循环 si=4 → SCALES 越界 panic。
