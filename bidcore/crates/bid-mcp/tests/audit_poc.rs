@@ -14,7 +14,7 @@
 //! MCP 服务进程退出。#[should_panic] 证明 panic 可达。
 
 use bid_domain::outline::OutlineSpec;
-use bid_domain::{Anchor, ParseStatus, ProjectStatus, Requirement};
+use bid_domain::{Anchor, ParseStatus, Requirement};
 use bid_mcp::{dispatch_with, BidService, ToolCall, ToolReply};
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -271,11 +271,13 @@ fn fixtures() -> PathBuf {
     std::fs::canonicalize(&p).unwrap_or(p)
 }
 
-/// from=u64::MAX → coverage_tools.rs:75 `from + size` debug 剖面算术溢出 panic
-/// （发生在 :76 越界守卫之前）——单请求杀整服务（stdio 主循环无 catch_unwind）。
+/// 修后回归门（先红后绿之绿的形态）：from=u64::MAX 及近溢出 from=MAX-10
+/// 修前在越界守卫之前 `from + size` 算术溢出 panic（#[should_panic] 形态
+/// 实锤过 panic 可达，见本文件首个提交/审计日志）——单请求杀整服务
+/// （stdio 主循环无 catch_unwind）。修后必须干净拒 E_UNPROCESSABLE，
+/// 且正常窗口不受伤。
 #[test]
-#[should_panic(expected = "attempt to add with overflow")]
-fn audit_poc_chunks_from_overflow_panics() {
+fn audit_poc_chunks_from_overflow_must_reject_cleanly() {
     let ws = std::env::temp_dir().join(format!(
         "bid-audit-chunks-{}-{}",
         std::process::id(),
@@ -302,10 +304,25 @@ fn audit_poc_chunks_from_overflow_panics() {
     let fid = out["file_ids"][0].as_str().expect("file id").to_string();
     let total = out["per_file"][0]["chunks"].as_u64().expect("chunks") as usize;
     assert!(total > 0, "文件应有块（实得 {total}）");
-    // 单请求 from=u64::MAX：预期红（panic=POC 实锤），修后应干净拒 E_UNPROCESSABLE
-    let _ = call(&mut svc, "get_document_chunks", json!({
-        "project_id": "PRJ-0001", "file_id": fid,
-        "from": 18446744073709551615u64, "size": 50,
-    }));
-    unreachable!("若到达此行说明已修（panic 不再发生）——请把本测试改为期望 E_UNPROCESSABLE");
+    // 溢出窗口两变体：修前均 panic（加法先于守卫），修后须干净拒
+    for from_bad in [u64::MAX, u64::MAX - 10] {
+        let reply = call(&mut svc, "get_document_chunks", json!({
+            "project_id": "PRJ-0001", "file_id": fid,
+            "from": from_bad, "size": 50,
+        }));
+        // Ok → err_text panic（fail-loud，不得静默成功）
+        let msg = err_text(&reply);
+        assert!(
+            msg.contains("越界"),
+            "应干净拒越界（非 panic、非成功）: {msg}"
+        );
+    }
+    // 正常窗口仍可用（修不伤正路）
+    let ok = ok_result(call(&mut svc, "get_document_chunks", json!({
+        "project_id": "PRJ-0001", "file_id": fid, "from": 0, "size": 50,
+    })));
+    assert!(
+        ok["chunks"].as_array().map(|a| !a.is_empty()).unwrap_or(false),
+        "正常窗口应返回非空块: {ok}"
+    );
 }
