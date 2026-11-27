@@ -225,3 +225,26 @@ fn time_unit_residual_forms_not_amount() {
         "带万真金额 28万 不得被工作日守卫误伤: {e:?}"
     );
 }
+
+// ---------------------------------------------------------------- 审计二轮 F4（2026-11-27）
+
+/// `amount_to_cn_upper` 的 `SCALES: [&str; 4]`（万/亿/万亿）顶界防御：
+/// `yuan ≥ 10^16`（亿亿元——非正常投标金额，但入参 `profile.bid_amount`
+/// 外部可控且 `parse_export_decision` 修前无值域上界，f64→u128 饱和转型
+/// 不挡巨值）时分段循环 `si` 达 4 → `SCALES[*si]` 索引越界 **panic
+/// （debug/release 双剖面）**——stdio/server 主循环无 catch_unwind，
+/// 单请求杀整服务。期望的正确行为：超界返回空串（渲染层落【待填】——
+/// 大写不凭空造，与「金额缺失/非正 → 空串」同款口径）。
+#[test]
+fn audit_amount_over_scale_ceiling_returns_empty_not_panic() {
+    use bid_tools::export::amount_to_cn_upper;
+    // 修前红：以下三行任一即 SCALES[4] 越界 panic
+    assert_eq!(amount_to_cn_upper(Some(1e16)), "", "亿亿（10^16）超 SCALES 顶界应空串");
+    assert_eq!(amount_to_cn_upper(Some(9.9e18)), "", "近 u64 上限巨值应空串");
+    assert_eq!(amount_to_cn_upper(Some(f64::MAX)), "", "f64 巨值经饱和转型仍应空串");
+    // 守卫只加不减：万亿顶界内仍正常换写
+    let ok = amount_to_cn_upper(Some(9_999_999_999_999_999.0));
+    assert!(ok.contains("万亿"), "万亿（<10^16）顶界内应正常换写（实得 {ok}）");
+    // 既有合法口径不回退（#117 任务 2 基线锚）
+    assert_eq!(amount_to_cn_upper(Some(4900000.0)), "肆佰玖拾万元整");
+}

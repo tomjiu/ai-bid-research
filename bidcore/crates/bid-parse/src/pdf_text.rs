@@ -2379,6 +2379,36 @@ mod tests {
         assert_eq!(t.streams_decoded, 1);
     }
 
+    /// 审计二轮 F5（2026-11-27）：解压炸弹防御——`inflate` 输出必须有
+    /// 上限（对齐 guard.rs 输入门纪律：LIMIT_INPUT_BYTES_PDF 只约束压缩前
+    /// 体积，不约束解压输出）。修前红：64MB+1 零数据流（压缩后 ~65KB）
+    /// 解出 64MB+ Vec 无上限实锤——crafted PDF（50MB 内嵌多个高压缩比流）
+    /// 走无 poppler/pdfium 的兜底路径即 OOM/长时占用。期望的正确行为：
+    /// 超上限解压被拒（None，走流不识别路径）。
+    #[test]
+    fn audit_inflate_caps_decompressed_output() {
+        use flate2::write::ZlibEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::best());
+        enc.write_all(&vec![0u8; 64 * 1024 * 1024 + 1]).unwrap();
+        let bomb = enc.finish().unwrap();
+        assert!(
+            bomb.len() < 1_000_000,
+            "高压缩比流实锤（64MB+1 → {}B）",
+            bomb.len()
+        );
+        match inflate(&bomb) {
+            None => {} // fail-closed：超上限拒
+            Some(v) => assert!(
+                v.len() <= 64 * 1024 * 1024,
+                "解压输出应受上限约束（实得 {}B）",
+                v.len()
+            ),
+        }
+    }
+
     #[test]
     fn ascii85_then_flate_chain_is_decoded() {
         // 实务里的 C-补遗 就是 [ /ASCII85Decode /FlateDecode ] 两层
