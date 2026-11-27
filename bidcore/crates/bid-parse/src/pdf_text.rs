@@ -683,10 +683,26 @@ fn decode_stream(data: &[u8], filters: &[String]) -> Option<Vec<u8>> {
     Some(cur)
 }
 
+/// 单个解压流输出上限（审计二轮 F5，2026-11-27）：正常 PDF 页文本流
+/// 不超过几 MB；crafted PDF 的 zlib 高压缩比流（65KB → 64MB+）可让
+/// `read_to_end` 无上限膨胀——`LIMIT_INPUT_BYTES_PDF`（500MB）只约束
+/// 压缩前体积，不约束解压输出。超限拒（None——走流不识别路径）。
+const INFLATE_LIMIT_BYTES: usize = 64 * 1024 * 1024;
+
 fn inflate(data: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     let mut dec = ZlibDecoder::new(data);
-    dec.read_to_end(&mut out).ok()?;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = dec.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        out.extend_from_slice(&buf[..n]);
+        if out.len() > INFLATE_LIMIT_BYTES {
+            return None; // fail-closed：解压炸弹防御
+        }
+    }
     Some(out)
 }
 

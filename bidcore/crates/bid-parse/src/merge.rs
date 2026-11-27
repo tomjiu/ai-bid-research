@@ -178,7 +178,12 @@ pub fn merge_extraction_with_prior(
         let mut req_covered: HashMap<usize, ()> = HashMap::new();
         for m in f.marks {
             let is_req = m.verdict.produces_requirement();
-            for i in m.from..=m.to {
+            // 深度防御（审计二轮 F3 消费面）：marks.to 超块数（历史脏数据/
+            // 绕校验写入——validate_marks 修前在 total_blocks==0 时豁免可让
+            // to=u64::MAX 落库）时迭代窗 clamp 到块数（与 compute_coverage
+            // 同纪律），不得无界迭代至 usize::MAX（挂死/OOM）。
+            let last = m.to.min(f.blocks.len().saturating_sub(1));
+            for i in m.from..=last {
                 covered.insert(i, ());
                 if is_req {
                     req_covered.insert(i, ());
