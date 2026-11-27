@@ -310,3 +310,68 @@ fn source_rule_and_independent_over_cap_claim_inside_same_quote_still_block() {
     let content = format!("引用「{excerpt}」");
     assert!(!cap_findings(&store_with_excerpt(&content, &excerpt)).is_empty());
 }
+
+// ---------------------------------------------------------------- #226-b 语义残余（e2e 既有红根因）
+//
+// 合成语料（fixtures/synth-tender A-招标文件 1.2/3.4.2）的处置形是
+// 「…的作否决投标处理」，mask 的条件规则正则只认「…的，其投标被否决」形
+// → 合法规则引用未被 mask → E_BID_CAP_DIRECTION 误报 BLOCKER
+// （e2e_artifacts_synth_tender 在 main 3c561c9 的既有红，动态复现在案）。
+// 契约（先红后绿）：语料两种形态的 mock 引用句 → 0 命中；引号外真超价仍拦。
+
+const CAP_RULE_SYNTH_A: &str = "投标报价超过最高限价的作否决投标处理。";
+const CAP_RULE_SYNTH_B: &str = "投标报价超过第一章及第五章所列招标控制价（最高限价）的，作否决投标处理。";
+
+#[test]
+fn synth_veto_disposition_quote_a_generated_by_mock_is_not_bidder_assertion() {
+    use bid_tools::draft::{generate_mock, ReqBrief, SectionDraftInput};
+    let input = SectionDraftInput {
+        section_id: "SEC-0001".into(),
+        title: "否决情形响应".into(),
+        target_chars: 100,
+        requirements: vec![ReqBrief {
+            id: "REQ-0001".into(),
+            category: "否决项".into(),
+            excerpt: CAP_RULE_SYNTH_A.into(),
+        }],
+        evidences: vec![],
+        instructions: None,
+    };
+    let content = generate_mock(&input);
+    assert!(content.contains(CAP_RULE_SYNTH_A), "Source excerpt must remain unchanged");
+    let findings = cap_findings(&store_with_excerpt(&content, CAP_RULE_SYNTH_A));
+    assert!(
+        findings.is_empty(),
+        "Synth corpus veto-disposition rule quote is not a bidder over-cap claim: {findings:?}"
+    );
+}
+
+#[test]
+fn synth_veto_disposition_quote_b_generated_by_mock_is_not_bidder_assertion() {
+    use bid_tools::draft::{generate_mock, ReqBrief, SectionDraftInput};
+    let input = SectionDraftInput {
+        section_id: "SEC-0001".into(),
+        title: "否决情形响应".into(),
+        target_chars: 100,
+        requirements: vec![ReqBrief {
+            id: "REQ-0001".into(),
+            category: "否决项".into(),
+            excerpt: CAP_RULE_SYNTH_B.into(),
+        }],
+        evidences: vec![],
+        instructions: None,
+    };
+    let content = generate_mock(&input);
+    assert!(content.contains(CAP_RULE_SYNTH_B), "Source excerpt must remain unchanged");
+    let findings = cap_findings(&store_with_excerpt(&content, CAP_RULE_SYNTH_B));
+    assert!(
+        findings.is_empty(),
+        "Synth corpus veto-disposition rule quote (qualified-cap form) is not a bidder over-cap claim: {findings:?}"
+    );
+}
+
+#[test]
+fn synth_veto_disposition_quote_cannot_hide_actual_over_cap_assertion_after_it() {
+    let content = format!("针对 [REQ-0001]「{CAP_RULE_SYNTH_A}」我方报价高于最高限价。");
+    assert!(!cap_findings(&store_with_excerpt(&content, CAP_RULE_SYNTH_A)).is_empty());
+}
