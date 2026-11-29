@@ -921,6 +921,14 @@ def t_bidcore_cargo():
         "Bus error",                       # 磁盘满时 ld 链接的实测形态（#306 复现）
         "error: could not compile `ironcalc_base`",  # 审计登记的沙箱假红形态
         "EMFILE", "Too many open files",
+        # 2026-11-28 合并预演轮实测（沙箱回收后系统包丢失形态）：无 root 的
+        # 头less 环境装不了 gtk dev / webkit2gtk-4.1，mang-app 的 rfd/tao/wry
+        # GUI 依赖链在 pkg-config 阶段以「custom build command for `gdk-sys`/
+        # `gtk-sys`」失败——与磁盘满同族（环境红非产品红），补进分类防误标
+        # 为产品回归（linux CI 有全装面不受影响）。
+        "failed to run custom build command for `gdk-sys",
+        "failed to run custom build command for `gtk-sys",
+        "webkit2gtk",
     ]
     env_hits = [s for s in env_signatures if s in out]
     all_green = _rc == 0 and failed == 0
