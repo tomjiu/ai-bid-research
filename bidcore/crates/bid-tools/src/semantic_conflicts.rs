@@ -169,13 +169,12 @@ fn control_price_hit(text: &str) -> Option<TopicHit> {
     let mut cands: Vec<ValPos> = Vec::new();
     let mut keyword = "控制价";
     for m in re.find_iter(text) {
-        let kw_head = &text[m.start()..m.start() + 3];
-        if kw_head.starts_with("最高限价") {
-            keyword = "最高限价";
-        } else {
-            keyword = "控制价";
-        }
         let c = re.captures(m.as_str()).unwrap();
+        // 审计三轮（#231）：字面 keyword 以 captures 组 1 判定。历史形态
+        // kw_head 取 3 字节（1 个汉字）对 4 字「最高限价」恒 starts_with
+        // 假——最高限价字面命中被错标为「控制价」；兄弟面（工期/保证金）
+        // 皆以 captures 组判字面，本面对齐。
+        keyword = if &c[1] == "最高限价" { "最高限价" } else { "控制价" };
         let raw: f64 = c[2].replace(',', "").replace('，', "").parse().ok()?;
         let value = if m.as_str().contains('万') {
             raw
@@ -565,5 +564,19 @@ mod tests {
         assert_eq!(cs.len(), 1);
         assert!((cs[0].main_value - 480.0).abs() < 1e-6, "元直述归一到万元");
         assert!((cs[0].addendum_value - 465.0).abs() < 1e-6);
+    }
+
+    /// 审计三轮（#231）：控制价族 keyword 判定失效——kw_head 取 3 字节
+    /// （1 个汉字）对 4 字「最高限价」恒 starts_with 假，「最高限价」字面
+    /// 命中被错标为「控制价」。兄弟面（工期/保证金）以 captures 组判字面
+    /// ——本面对齐。现行消费面（配对判定的 topic == "控制价" 短路）使错标
+    /// 无用户可见出口——潜在缺陷（未来消费 keyword 的代码会继承错标）。
+    #[test]
+    fn control_price_keyword_labels_genuinely() {
+        let hit = control_price_hit("本项目最高限价（招标控制价）：人民币 480 万元。").unwrap();
+        assert_eq!(hit.topic, "控制价");
+        assert_eq!(hit.keyword, "最高限价", "「最高限价」字面命中须如实标注 keyword");
+        let hit2 = control_price_hit("本项目招标控制价为人民币 480 万元。").unwrap();
+        assert_eq!(hit2.keyword, "控制价");
     }
 }
