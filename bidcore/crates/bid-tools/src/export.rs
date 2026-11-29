@@ -1012,9 +1012,10 @@ impl<'a> DocumentExporter<'a> {
         Self { nodes, evidences }
     }
 
-    /// 图片目标解析 + 读取（#68 阶段 3——EV-id / 相对路径 / 绝对路径）。
+    /// 图片目标解析 + 读取（#68 阶段 3——EV-id / 相对路径 / 绝对路径，
+    /// 均须经 `resolve_image_target` 的工作区围栏）。
     fn resolve_image(&self, ws: &Path, target: &str) -> Result<Vec<u8>, ExportError> {
-        let path = resolve_image_target(self.evidences, ws, target);
+        let path = resolve_image_target(self.evidences, ws, target)?;
         std::fs::read(&path).map_err(|e| ExportError::ImageUnresolvable {
             target: target.to_string(),
             why: format!("{} 读取失败: {e}", path.display()),
@@ -1834,17 +1835,64 @@ fn split_table_row(line: &str) -> Vec<String> {
     cells.push(cur.trim().to_string());
     cells
 }
-/// 图片目标解析（EV-id → 证据源文件；路径 → 相对 workspace 或绝对）。
-fn resolve_image_target(evidences: &[Evidence], ws: &Path, target: &str) -> PathBuf {
-    if let Some(ev) = evidences.iter().find(|e| e.id == target) {
-        return ws.join("files").join(&ev.source_file);
-    }
-    let p = Path::new(target);
-    if p.is_absolute() {
-        p.to_path_buf()
+/// 图片目标解析（EV-id → 证据源文件；相对路径 → 相对工作区根；绝对路径 →
+/// 须已在工作区内）。
+///
+/// # 工作区围栏（fail-closed，审计 POC-1 2026-11-27）
+///
+/// 修前：绝对路径原样放行 + 相对路径 join 无 `..` 校验——四条正文写入面
+/// （draft/external/rewrite/append）均不校验图片语法，生产工具链可把**工作
+/// 区外**的任意本地可读图片文件（如 `![](/etc/…/机密.png)`）嵌入对外交付
+/// 的标书 docx——外泄通道。本函数是导出链图片唯一解析口，三查封堵：
+/// ① 词法面：任何 `..` 上跳分量拒（覆盖相对路径与 EV `source_file` 注入面）；
+/// ② 绝对面：绝对路径词法上必须落在工作区前缀内；
+/// ③ 实体面：双侧 canonicalize（存在时）后必须仍在工作区实体内（抗
+///    symlink 外指）。与 tools.rs `output_path` 围栏同一纪律（导出产物
+/// 不落工作区外、导出素材不取工作区外）。
+fn resolve_image_target(
+    evidences: &[Evidence],
+    ws: &Path,
+    target: &str,
+) -> Result<PathBuf, ExportError> {
+    let fenced = |path: &std::path::Path, why: &str| -> ExportError {
+        ExportError::ImageUnresolvable {
+            target: target.to_string(),
+            why: format!(
+                "{why}: {}（工作区围栏——图片只允许工作区内文件）",
+                path.display()
+            ),
+        }
+    };
+    let path = if let Some(ev) = evidences.iter().find(|e| e.id == target) {
+        ws.join("files").join(&ev.source_file)
     } else {
-        ws.join(p)
+        let p = Path::new(target);
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            ws.join(p)
+        }
+    };
+    // ① 词法面：`..` 上跳分量一律拒
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(fenced(&path, "路径含 .. 上跳分量"));
     }
+    // ② 绝对面：词法上必须已在工作区内
+    if path.is_absolute() && !path.starts_with(ws) {
+        return Err(fenced(&path, "绝对路径在工作区外"));
+    }
+    // ③ 实体面：双侧 canonicalize（存在时）后仍在工作区内（抗 symlink 外指）
+    if let (Ok(ws_canon), Ok(canon)) =
+        (std::fs::canonicalize(ws), std::fs::canonicalize(&path))
+    {
+        if !canon.starts_with(&ws_canon) {
+            return Err(fenced(&canon, "解析后落在工作区外"));
+        }
+    }
+    Ok(path)
 }
 
 /// 版面宽上限（内容区 6 英寸 @96dpi——A4 默认边距的安全面；超出等比缩放）。

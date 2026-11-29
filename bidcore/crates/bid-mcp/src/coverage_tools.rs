@@ -72,12 +72,17 @@ pub fn get_document_chunks(svc: &mut BidService, args: Value) -> ToolResult {
 
     let file = find_parsed(svc, &file_id, TOOL)?;
     let total = file.blocks.len();
-    let end = (from + size as usize).min(total);
-    if from >= total && total > 0 {
+    // 越界守卫先于算术（审计 POC-2，2026-11-27）：修前 `from + size` 在本
+    // 守卫之前做加法——debug 剖面下 from=u64::MAX 单请求即算术溢出 panic，
+    // 而 stdio/server 主循环无 catch_unwind，等于单请求杀整服务；旧守卫的
+    // `total > 0` 条件还漏掉「total==0 且 from>0」的切片区间 panic 路径。
+    // fail-closed：from>0 且越过末端（含空文件）一律干净拒。
+    if from > 0 && from >= total {
         return Err(ToolError::EUnprocessable {
             what: format!("{TOOL}: from={from} 越界（文件共 {total} 块）"),
         });
     }
+    let end = from.saturating_add(size as usize).min(total);
 
     let marks = svc.store().block_marks_of(&file_id);
     let covered: HashMap<usize, &str> = marks
