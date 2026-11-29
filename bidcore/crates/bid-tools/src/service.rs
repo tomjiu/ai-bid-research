@@ -2227,6 +2227,30 @@ impl BidService {
                 ),
             });
         }
+        // ---- 1j-3. 报价方向门（#224——导出时点独立复算，fail-closed）：
+        //      章正文「报价高于限价」反向断言（E_BID_CAP_DIRECTION）只在
+        //      validate 流程消费（validate.rs 规则 9b），导出门序列此前无
+        //      方向门——validate 后改稿引入的真超价可经「人工记审批准
+        //      （PreExportConfirm 重审）→ export」旁路（#224 动态复现）。
+        //      与 1c 写作验收门同款纪律：记审面是流程事实不是质量事实，
+        //      人工批准不代替质量复算、本门不消费 reviews/RT/gate_approved；
+        //      复用 validate::bid_cap_direction_findings（同一公开函数——
+        //      #222/#223 已修合法规则引用误判面：已核验 REQ 锚中的条件
+        //      否决规则「」引用与否定合规报价不误拦，导出复算不回退口径）。
+        let cap_dir_f = crate::validate::bid_cap_direction_findings(self.store());
+        if !cap_dir_f.is_empty() {
+            let detail = cap_dir_f
+                .iter()
+                .map(|f| f.message.clone())
+                .collect::<Vec<_>>()
+                .join("；");
+            return Err(ToolError::EUnprocessable {
+                reason: format!(
+                    "报价方向门未过：{} 处报价高于限价反向断言（#224 导出时点独立复算，不消费记审面——人工批准不代替质量复算；含已核验规则引用的合法面不误拦）——{detail}；修正事实断言后重走 validate 复核与 pre_export_confirm",
+                    cap_dir_f.len(),
+                ),
+            });
+        }
         // ---- 1k. 格式件核对清单（#88 审计 F-06——可见面：格式要求类 REQ
         //      指名的件不在七件标准面 → 告警不拦；硬化待件名抽取产品化）。
         for w in crate::validate::format_docs_checklist(self.store()) {
