@@ -191,12 +191,19 @@ impl CoverageError {
 }
 
 /// 校验一组标记（纯函数——零 IO）。
+///
+/// 审计二轮 F3（2026-11-27）：修前 OutOfBounds 检查带 `total_blocks > 0`
+/// 前置——**零块文件豁免**，`to=u64::MAX` 的无界 mark 能通过校验落库，
+/// 下游消费点（get_document_chunks / merge 的 `m.from..=m.to` 迭代）
+/// 无 clamp → 约 1.8e19 次迭代挂死/OOM（非 panic，catch_unwind 也救不了）。
+/// 零块文件（空 docx / 零产出空白扫描 PDF——真实可达状态）无块可标：
+/// 任何 mark 均拒。
 pub fn validate_marks(marks: &[BlockMark], total_blocks: usize) -> Result<(), CoverageError> {
     for m in marks {
         if !m.is_valid_range() {
             return Err(CoverageError::InvalidRange { from: m.from, to: m.to });
         }
-        if total_blocks > 0 && m.to >= total_blocks {
+        if m.to >= total_blocks {
             return Err(CoverageError::OutOfBounds {
                 from: m.from, to: m.to, total: total_blocks,
             });

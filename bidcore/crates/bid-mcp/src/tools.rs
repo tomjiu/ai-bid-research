@@ -3618,7 +3618,23 @@ fn parse_export_decision(profile: &Value) -> Result<bid_tools::export::ExportDec
     let mut d = bid_tools::export::ExportDecision::default();
     match profile.get("bid_amount") {
         None | Some(Value::Null) => {}
-        Some(v) if v.is_number() => d.bid_amount = v.as_f64(),
+        Some(v) if v.is_number() => {
+            d.bid_amount = v.as_f64();
+            // 审计二轮 F4（2026-11-27）：值域哨兵——f64 巨值经饱和转型
+            // u128 后 `amount_to_cn_upper` 的 SCALES[&str;4] 分段越界 panic
+            // （yuan ≥ 10^16 即亿亿；debug/release 双剖面）。万亿已是业务
+            // 顶界，超界多为单位错误或恶意入参——fail-closed 响亮拒
+            // （与「类型不对响亮拒」同款口径，静默吞拼错字段 = 导出不自知）。
+            if let Some(a) = d.bid_amount {
+                if !a.is_finite() || a <= 0.0 || a >= 1e16 {
+                    return Err(ToolError::EUnprocessable {
+                        what: format!(
+                            "{TOOL}: profile.bid_amount={a} 超出合法投标金额值域（0, 10^16）元——万亿已是业务顶界，超界多为单位错误或恶意入参（修前下游换写面将 SCALES 索引越界 panic 杀服务）"
+                        ),
+                    })
+                }
+            }
+        }
         Some(_) => {
             return Err(ToolError::EUnprocessable {
                 what: format!("{TOOL}: profile.bid_amount 须为数值（元，如 15800000）"),

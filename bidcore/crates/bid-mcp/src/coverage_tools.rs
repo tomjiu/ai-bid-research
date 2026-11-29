@@ -82,7 +82,13 @@ pub fn get_document_chunks(svc: &mut BidService, args: Value) -> ToolResult {
     let marks = svc.store().block_marks_of(&file_id);
     let covered: HashMap<usize, &str> = marks
         .iter()
-        .flat_map(|m| (m.from..=m.to).map(move |i| (i, m.verdict.as_str())))
+        .flat_map(|m| {
+            // 深度防御（审计二轮 F3 消费面）：历史脏数据/绕校验写入的 mark
+            // 的 to 可能超块数——迭代窗 clamp 到块数（与 compute_coverage 的
+            // `m.to.min(total-1)` 同纪律），不得无界迭代至 usize::MAX。
+            let last = m.to.min(total.saturating_sub(1));
+            (m.from..=last).map(move |i| (i, m.verdict.as_str()))
+        })
         .collect();
 
     let chunks: Vec<Value> = file.blocks[from..end]

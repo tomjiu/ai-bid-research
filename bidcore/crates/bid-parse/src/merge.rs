@@ -178,7 +178,12 @@ pub fn merge_extraction_with_prior(
         let mut req_covered: HashMap<usize, ()> = HashMap::new();
         for m in f.marks {
             let is_req = m.verdict.produces_requirement();
-            for i in m.from..=m.to {
+            // 深度防御（审计二轮 F3 消费面）：marks.to 超块数（历史脏数据/
+            // 绕校验写入——validate_marks 修前在 total_blocks==0 时豁免可让
+            // to=u64::MAX 落库）时迭代窗 clamp 到块数（与 compute_coverage
+            // 同纪律），不得无界迭代至 usize::MAX（挂死/OOM）。
+            let last = m.to.min(f.blocks.len().saturating_sub(1));
+            for i in m.from..=last {
                 covered.insert(i, ());
                 if is_req {
                     req_covered.insert(i, ());
@@ -489,6 +494,23 @@ mod tests {
         assert_eq!(stats.agent_requirements, 0);
         assert_eq!(stats.uncovered_blocks, 2);
         assert!(!stats.coverage_complete);
+    }
+
+    /// 审计二轮 F3 消费面（2026-11-27）：marks.to 超块数（历史脏数据/
+    /// 入参校验漏网——`validate_marks` 在 total_blocks==0 时豁免可让
+    /// `to=u64::MAX` 落库）时，覆盖迭代必须 clamp 到块数。修前红：
+    /// `for i in m.from..=m.to` 无 clamp，to=usize::MAX 时迭代约 1.8e19
+    /// 次（挂死/OOM——非 panic，catch_unwind 也救不了）。期望的正确
+    /// 行为：有限时间返回，覆盖统计按块数口径（2 块全被覆盖）。
+    #[test]
+    fn audit_marks_to_clamped_to_block_count_on_merge() {
+        let blocks = vec![block(0, "p1", "1.1 要求A"), block(1, "p1", "1.2 要求B")];
+        let marks = vec![mark(0, usize::MAX)];
+        let f = face("A-主文件", &blocks, &marks, &[]);
+        let (_out, stats) = merge_extraction(&[f], vec![]);
+        // 0..=MAX（clamp 后 0..=1）覆盖全部 2 块
+        assert_eq!(stats.uncovered_blocks, 0);
+        assert!(stats.coverage_complete);
     }
 
     #[test]

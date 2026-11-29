@@ -507,6 +507,15 @@ pub fn amount_to_cn_upper(amount: Option<f64>) -> String {
     };
     let cents = (a * 100.0).round() as u128;
     let yuan = cents / 100;
+    // 审计二轮 F4（2026-11-27）：超界防御——yuan ≥ 10^16（亿亿）时万进制
+    // 分段 si 将达 SCALES 长度（4）→ 索引越界 panic（debug/release 双剖面，
+    // f64 巨值饱和转型 u128 后同样命中）。超万亿顶界返回空串——渲染层落
+    // 【待填】（大写不凭空造，与「金额缺失/非正 → 空串」同款口径）；上游
+    // parse_export_decision 值域哨兵为本防御的第一道门，此处为纯函数
+    // 不变量（任何调用方安全）。
+    if yuan >= 10_u128.pow(16) {
+        return String::new();
+    }
     let jiao = ((cents % 100) / 10) as u8;
     let fen = (cents % 10) as u8;
 
