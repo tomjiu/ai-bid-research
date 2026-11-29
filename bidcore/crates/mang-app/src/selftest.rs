@@ -1604,7 +1604,7 @@ pub fn run(ui_dir: Option<&std::path::Path>) -> i32 {
     let _ = std::fs::remove_dir_all(&ws_r15);
 
     // ---- #47 R25（向导深水区）：建纲流全链——全新 DRAFT 工作区，导入 →
-    //      抽取（bid.extract，确定性规则）→ 推荐（bid.length_profile，四档
+    //      抽取（bid.extract，确定性规则）→ 推荐（bid.length_profile，五档
     //      alternatives + 信号面）→ 建纲（bid.build_outline，practical 档）→
     //      bid.outline 章节树呈现。UI 断档收口的自测面锁定——此前这三步
     //      只能走 MCP 管线（树区空态明文「由 Agent 走」）。
@@ -1655,15 +1655,18 @@ pub fn run(ui_dir: Option<&std::path::Path>) -> i32 {
             && st25["quick_stats"]["requirements"].as_u64() == Some(ex_total),
         format!("reqs={:?}", st25["quick_stats"]["requirements"]),
     );
-    // 推荐：四档 alternatives + 信号面（#287 呈现义务的壳面直通）
+    // 推荐：五档 alternatives + 信号面（#287 呈现义务的壳面直通；
+    // #133 A2 补 Compact 紧凑档后 ALL=5——2026-11-29 mang-app 本地 optroot
+    // 首跑实测 selftest 红（alts=5 vs 旧断言 4），与 bid-mcp
+    // length_profile_tool.rs:205「五档」口径对齐后修）
     let resp = call(&ctx, json!({"id":"t-bid-lp25","cmd":"bid.length_profile"}));
     let lp25 = result(&resp);
     let alts25 = lp25["recommendation"]["alternatives"].as_array().map(|a| a.len()).unwrap_or(0);
     r.check(
-        "bid.length_profile(推荐+四档)",
+        "bid.length_profile(推荐+五档)",
         resp["ok"] == json!(true)
             && lp25["recommendation"]["recommended_profile"].is_string()
-            && alts25 == 4
+            && alts25 == 5
             && lp25["recommendation"]["signals"]["scoring_detail_count"].is_u64(),
         format!("alts={alts25}"),
     );
