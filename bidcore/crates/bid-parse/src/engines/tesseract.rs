@@ -154,17 +154,15 @@ impl TesseractOcr {
                 | RunOutcome::Spawn { .. } => {
                     return Err(format!("tesseract 治理失败: {}", short_err(&ocr)));
                 }
-                RunOutcome::NonZeroExit { mut stderr_head, .. } => {
+                RunOutcome::NonZeroExit { stderr_head, .. } => {
                     // #380（B-09）：单页失败跳过该页、**继续后续页**——旧实现
                     // break 导致第 N 页失败后其后所有页不再 OCR（100 页件第 5
                     // 页失败 = 95 页静默丢失，远超「该页残缺」的数据面语义）。
                     // 失败页号入清单，截断范围进 summary（部分成功可见）。
+                    // H-7：字符边界安全截断（旧 truncate(80) 落 CJK 中间 panic）。
                     ocr_fail_pages += 1;
                     failed_pages.push(pi + 1);
-                    if stderr_head.trim().len() > 80 {
-                        stderr_head.truncate(80);
-                    }
-                    failed_stderr = stderr_head;
+                    failed_stderr = truncate_head_utf8(&stderr_head, 80);
                     continue;
                 }
             };
@@ -420,12 +418,10 @@ impl TesseractOcr {
             let ocr = guard::run_limited(t_cmd, TIMEOUT_TESSERACT, LIMIT_TESSERACT_STDOUT);
             let page_text = match ocr {
                 RunOutcome::Success { stdout } => stdout,
-                RunOutcome::NonZeroExit { mut stderr_head, .. } => {
+                RunOutcome::NonZeroExit { stderr_head, .. } => {
                     failed_pages.push(p);
-                    if stderr_head.trim().len() > 80 {
-                        stderr_head.truncate(80);
-                    }
-                    stderr_note = Some(stderr_head);
+                    // H-7：字符边界安全截断（旧 truncate(80) 落 CJK 中间 panic）。
+                    stderr_note = Some(truncate_head_utf8(&stderr_head, 80));
                     continue;
                 }
                 other => {
@@ -459,6 +455,14 @@ impl TesseractOcr {
     }
 }
 
+/// stderr 头部安全截断（审计四轮 H-7）：`String::truncate(n)` 按字节
+/// 截断，落在多字节字符中间即 panic——本地化中文 stderr（子进程
+/// `from_utf8_lossy` 产物）常态命中。字符截断永无 panic，纯 ASCII 时
+/// 与旧 `truncate(n)` 语义一致。
+fn truncate_head_utf8(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -479,6 +483,35 @@ mod tests {
         assert_eq!(LIMIT_PDFTOTEXT_STDOUT, 64 * 1024 * 1024);
         assert_eq!(LIMIT_TESSERACT_STDOUT, 1024 * 1024);
         assert_eq!(MAX_OCR_PAGES, 200);
+    }
+
+    /// 审计轮 H-7（先红后绿）：stderr 头部截断必须字符边界安全。
+    ///
+    /// 红（机制根，沙箱 rustc 级已复现）：`String::truncate(80)` 落在
+    /// 多字节字符中间 panic——本地化中文 stderr（from_utf8_lossy 可含
+    /// U+FFFD/中文）常态命中；本测试钉住该机制，修后走
+    /// [`truncate_head_utf8`] 的字符截断（不 panic、上限 80 字符）。
+    #[test]
+    fn stderr_head_truncate_mechanism_panics_at_byte_boundary() {
+        // 机制钉子：字节截断落 CJK 中间必 panic（修前生产路径两处同款写法）
+        let mut s = "中".repeat(100);
+        let r = std::panic::catch_unwind(move || s.truncate(80));
+        assert!(r.is_err(), "String::truncate 字节截断落 CJK 中间必 panic（机制根）");
+    }
+
+    /// H-7 绿面：生产同款语义经 [`truncate_head_utf8`]——80 字符上限、
+    /// 边界安全、纯 ASCII 时与旧 `truncate(80)` 逐字节一致。
+    /// （红存证：E0425 编译红已记录于本轮回执；M-e 红先行时整体注释，
+    /// 修复落地时恢复。）
+    #[test]
+    fn stderr_head_truncate_is_char_boundary_safe() {
+        let s = "中".repeat(100);
+        let t = truncate_head_utf8(&s, 80);
+        assert_eq!(t.chars().count(), 80, "80 字符上限");
+        assert!(t.chars().all(|c| c == '中'), "完整字符不劈半");
+        let ascii = "e".repeat(200);
+        assert_eq!(truncate_head_utf8(&ascii, 80).len(), 80, "ASCII 同旧语义");
+        assert_eq!(truncate_head_utf8("短", 80), "短", "不超上限原样");
     }
 
     /// #380（B-10）：探测失败回退**门值**而非 1——回退 1 是整件只 OCR
