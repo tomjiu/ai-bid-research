@@ -4090,20 +4090,24 @@ mod tests {
             "project 元信息随行（id 锚定）：{r}"
         );
 
-        // 5) bid.length_profile：只读推荐（推荐档 + 四档 alternatives + 信号）
+        // 5) bid.length_profile：只读推荐（推荐档 + 五档 alternatives + 信号）
         let r = call(&ctx, "bid.length_profile", json!({}));
         assert_eq!(r["ok"], json!(true), "推荐应成功：{r}");
         let rec = &r["result"]["recommendation"];
         assert!(
             rec["recommended_profile"].is_string(),
-            "推荐档在场（四档键）：{rec}"
+            "推荐档在场（五档键）：{rec}"
         );
         assert!(
             rec["profile_label"].is_string(),
             "推荐档中文标签在场：{rec}"
         );
+        // #133 A2 补 Compact 紧凑档后 ALL=5——#238 只对齐了 selftest.rs，
+        // 本测试（bid.rs 壳面同款断言）漏改（2026-11-30 mang-app optroot
+        // 首跑实测发现 main 既有红 alts=5 vs 旧断言 4）。与 selftest.rs
+        // 「五档」口径及 bid-mcp length_profile_tool.rs:205 对齐。
         let alts = rec["alternatives"].as_array().cloned().unwrap_or_default();
-        assert_eq!(alts.len(), 4, "四档 alternatives 全量（#287 呈现义务）：{rec}");
+        assert_eq!(alts.len(), 5, "五档 alternatives 全量（#287 呈现义务）：{rec}");
         assert!(
             alts.iter().all(|a| a["label"].is_string() && a["chars"].is_u64()),
             "每档带标签与字数：{rec}"
