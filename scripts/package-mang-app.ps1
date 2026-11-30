@@ -70,7 +70,8 @@ if (-not $SkipBuild) {
 
 # ---- 3. 校验门 ----
 Write-Host "[3/4] 校验产物完整性"
-$exe = Join-Path $appDir "target\release\mang-app.exe"
+# exe 产物在 workspace 根 target（bidcore/target），不是 crate 目录
+$exe = Join-Path $repo "bidcore\target\release\mang-app.exe"
 $checks = @(
     @{ Path = $exe;                                  Desc = "mang-app.exe（release 构建）" },
     @{ Path = (Join-Path $dist "mang\index.html");   Desc = "UI 入口页 mang\index.html（布局约定）" },
