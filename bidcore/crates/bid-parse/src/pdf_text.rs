@@ -185,6 +185,8 @@ fn collect_cmaps(bytes: &[u8]) -> CMap {
         for (k, v) in cm.range_map {
             merged.range_map.entry(k).or_insert(v);
         }
+        // H-2：截断标志并集传播（merged 回退字体同得 fail-visible 面）。
+        merged.range_truncated |= cm.range_truncated;
     }
     merged
 }
@@ -208,9 +210,20 @@ fn collect_cmaps_inner(bytes: &[u8]) -> Vec<CMap> {
         }
         k = p + key.len();
     }
+    // M-d（审计四轮，2026-11-30）：引用号去重 + 对象头单遍索引——重复
+    // 引用与不存在对象号此前逐号全文件线性扫（O(N×M)：crafted 6k 重复
+    // 引用实测 44.6s，放大到 20 万引用即数小时 CPU 挂死面）。去重后唯一
+    // 引用数 = 真实字体数（十~百级）；对象头索引（与 collect_font_cmaps
+    // 步骤 1 同款词法）让不存在号 O(log) 快速失败，不再进全文件扫描。
+    obj_nums.sort_unstable();
+    obj_nums.dedup();
+    let head_nums = object_head_nums(bytes);
 
     let mut out = Vec::new();
     for n in obj_nums {
+        if !head_nums.contains(&n) {
+            continue; // 对象号不存在：索引快速失败（不再全文件扫）
+        }
         if let Some(body) = object_stream_bytes(bytes, n) {
             let text = String::from_utf8_lossy(&body).to_string();
             let cm = CMap::parse(&text);
@@ -220,6 +233,26 @@ fn collect_cmaps_inner(bytes: &[u8]) -> Vec<CMap> {
         }
     }
     out
+}
+
+/// 全文件对象号集合（单遍扫描建索引——`N 0 obj` 头的完整数字串词法，
+/// 与 [`collect_font_cmaps`] 步骤 1 一致）。
+fn object_head_nums(bytes: &[u8]) -> std::collections::BTreeSet<u64> {
+    let mut set = std::collections::BTreeSet::new();
+    let mut k = 0usize;
+    while let Some(p) = find_from(bytes, k, b" 0 obj") {
+        let mut j = p;
+        while j > 0 && bytes[j - 1].is_ascii_digit() {
+            j -= 1;
+        }
+        if j < p {
+            if let Ok(n) = std::str::from_utf8(&bytes[j..p]).unwrap_or("").parse::<u64>() {
+                set.insert(n);
+            }
+        }
+        k = p + 6;
+    }
+    set
 }
 
 // ---------------------------------------------------------------- UniXX-UCS2 字体上下文（issue #200）
@@ -687,6 +720,8 @@ fn decode_stream(data: &[u8], filters: &[String]) -> Option<Vec<u8>> {
 /// 不超过几 MB；crafted PDF 的 zlib 高压缩比流（65KB → 64MB+）可让
 /// `read_to_end` 无上限膨胀——`LIMIT_INPUT_BYTES_PDF`（500MB）只约束
 /// 压缩前体积，不约束解压输出。超限拒（None——走流不识别路径）。
+/// 审计四轮 H-1（2026-11-30）：上限为解码过滤器族共用真源——
+/// `RunLengthDecode` 同受此闸（2 输入字节 → 128 输出的 64× 放大面）。
 const INFLATE_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 
 fn inflate(data: &[u8]) -> Option<Vec<u8>> {
@@ -746,6 +781,11 @@ fn hex_val(b: u8) -> Option<u8> {
 ///
 /// 首字节 n：0..=127 表示接下来 n+1 个字节原样拷贝；
 /// 129..=255 表示接下来的 1 个字节重复 257-n 次；128 为结束。
+///
+/// 审计四轮 H-1（2026-11-30）：输出受 [`INFLATE_LIMIT_BYTES`] 同源上限——
+/// `129, byte` 对为 64× 放大器，1MB 输入可造 64MB+ 输出；字体探测在
+/// poppler 正常路径即可达 `decode_stream`。超限返 None（fail-closed，
+/// 流计入 skipped——不冒充成文本）。
 pub fn run_length_decode(data: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     let mut k = 0usize;
@@ -771,6 +811,9 @@ pub fn run_length_decode(data: &[u8]) -> Option<Vec<u8>> {
             k += 1;
             let reps = 257 - n as usize;
             out.extend(std::iter::repeat(byte).take(reps));
+        }
+        if out.len() > INFLATE_LIMIT_BYTES {
+            return None; // H-1：解压炸弹防御（与 Flate 同源输出闸）
         }
     }
     Some(out)
@@ -848,6 +891,9 @@ pub struct CMap {
     range_map: std::collections::BTreeMap<u32, String>,
     // Array destinations are not implemented by this minimal decoder.
     unsupported_array: bool,
+    /// 审计四轮 H-2（2026-11-30）：展开条目被总量闸截断——不冒充完整
+    /// CMap（使用中字体会走 [`check_cmap_quality`] 的 fail-visible 拒收面）。
+    range_truncated: bool,
 }
 
 impl CMap {
@@ -879,9 +925,22 @@ impl CMap {
             .join("\n");
         let src = uncommented.as_str();
         let mut cm = CMap::default();
+        // H-2（审计四轮）：展开条目总量闸——bfchar + bfrange 合计封顶
+        // 1M 条（64MB 流 ≈ 300 万条 triple × 65536 项的二次放大防御）。
+        // 超限停插并记 `range_truncated`（截断可见，不静默丢）；正常
+        // CMap 全量万级以内，不受闸影响。
+        let mut total: usize = 0;
         for chunk in between_all(src, "beginbfchar", "endbfchar") {
             for (code, dst) in parse_hex_pairs(chunk) {
+                if total >= CMAP_RANGE_ENTRY_LIMIT {
+                    cm.range_truncated = true;
+                    break;
+                }
                 cm.single.insert(code, dst);
+                total += 1;
+            }
+            if cm.range_truncated {
+                break;
             }
         }
         for chunk in between_all(src, "beginbfrange", "endbfrange") {
@@ -889,18 +948,32 @@ impl CMap {
                 cm.unsupported_array = true;
                 continue; // Never reinterpret array members as scalar ranges.
             }
+            if cm.range_truncated {
+                break; // 闸已触发：剩余 triple 整体不再展开
+            }
             for (lo, hi, base) in parse_hex_triples(chunk) {
                 let n = hi.saturating_sub(lo).min(65_535) + 1;
                 let mut cur = base_codepoint(&base);
                 for code in lo..=lo + n - 1 {
+                    if total >= CMAP_RANGE_ENTRY_LIMIT {
+                        cm.range_truncated = true;
+                        break;
+                    }
                     cm.range_map.insert(code, codepoint_to_string(cur));
+                    total += 1;
                     cur = cur.saturating_add(1);
+                }
+                if cm.range_truncated {
+                    break;
                 }
             }
         }
         cm
     }
 }
+
+/// bfrange/bfchar 展开条目总量上限（H-2）。
+const CMAP_RANGE_ENTRY_LIMIT: usize = 1_000_000;
 
 /// 取出 hay 里所有 `start…end` 之间的片段（不含顺序外的子片）。
 fn between_all<'a>(hay: &'a str, start: &str, end: &str) -> Vec<&'a str> {
@@ -1277,14 +1350,21 @@ fn extract_text_lines(
 /// Syntax/decoder capability check, not a language or requirement-count heuristic.
 /// Run only when a selected font actually emits text; unused fonts and scans pass.
 fn check_cmap_quality(fcmaps: &FontCMaps, font: Option<&str>) -> Result<(), PdfTextError> {
-    if font
-        .and_then(|f| fcmaps.maps.get(f))
-        .is_some_and(|cm| cm.unsupported_array)
-    {
-        return Err(PdfTextError::Unsupported(format!(
-            "PDF_QUALITY_UNSUPPORTED_CMAP: route=rust-fallback quality=rejected; font={} uses ToUnicode bfrange array destinations unsupported by this decoder; use a compatible PDFium/poppler parser",
-            font.unwrap_or("unknown")
-        )));
+    if let Some(cm) = font.and_then(|f| fcmaps.maps.get(f)) {
+        if cm.unsupported_array {
+            return Err(PdfTextError::Unsupported(format!(
+                "PDF_QUALITY_UNSUPPORTED_CMAP: route=rust-fallback quality=rejected; font={} uses ToUnicode bfrange array destinations unsupported by this decoder; use a compatible PDFium/poppler parser",
+                font.unwrap_or("unknown")
+            )));
+        }
+        // H-2（审计四轮）：展开被总量闸截断的 CMap 不得冒充完整映射。
+        if cm.range_truncated {
+            return Err(PdfTextError::Unsupported(format!(
+                "PDF_QUALITY_TRUNCATED_CMAP: route=rust-fallback quality=rejected; font={} ToUnicode bfrange/bfchar expansion exceeded the {}-entry cap (crafted-stream defense); use a compatible PDFium/poppler parser",
+                font.unwrap_or("unknown"),
+                CMAP_RANGE_ENTRY_LIMIT
+            )));
+        }
     }
     Ok(())
 }
@@ -2335,6 +2415,7 @@ mod tests {
         ranges: Vec::new(),
         range_map: std::collections::BTreeMap::new(),
         unsupported_array: false,
+        range_truncated: false,
     };
 
     // ---------------------------------------------------------------- 工具
