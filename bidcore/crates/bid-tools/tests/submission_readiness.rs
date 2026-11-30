@@ -277,3 +277,56 @@ fn readiness_consumes_fresh_view_without_manual_rebuild() {
     assert_eq!(vr.status, bid_domain::matrix::ResponseStatus::Responded,
         "新鲜视图已反映正文实写（陈旧 built matrix 仍是 NOT_RESPONDED——两视图分工）");
 }
+
+// ================================================================ 审计四轮 H-5：按包收敛的就绪面
+
+/// H-5 消费面钉（根因红已存证于 bid-domain matrix_view 测试）：多包项目
+/// 选包后，**其他包**的未响应必选项不得把本包的提交就绪恒锁 false
+/// （修复前 matrix_view 用全集 → 他包行恒 NOT_RESPONDED → 死锁）。
+#[test]
+fn readiness_not_deadlocked_by_other_package_rows() {
+    fn pkg_req(id: &str, category: &str, excerpt: &str, pkg: Option<&str>) -> Requirement {
+        let mut r = req(id, category, excerpt);
+        if let Some(p) = pkg {
+            r.params.insert(
+                bid_domain::packages::REQ_PARAM_PACKAGE_ID.into(),
+                serde_json::json!(p),
+            );
+        }
+        r
+    }
+    let mut s = DomainStore::new();
+    s.create_project("H5 就绪", "C-H5", "明标", "h5-key").unwrap();
+    s.upsert_file("招标文件.docx", "招标文件", "sha-h5", 10, 1, 50, 0, ParseStatus::Ok, "").unwrap();
+    s.set_requirements(vec![
+        pkg_req("REQ-0001", "否决项", "本包须提交项目经理一级建造师证书", Some("PKG-01")),
+        pkg_req("REQ-0002", "否决项", "其他包专用资质（与本包无关）", Some("PKG-02")),
+    ])
+    .unwrap();
+    s.set_packages(vec![
+        bid_domain::packages::PackageInfo::new(1, "第1包".into(), "包".into(), vec![]),
+        bid_domain::packages::PackageInfo::new(2, "第2包".into(), "包".into(), vec![]),
+    ]);
+    s.select_package("PKG-01").unwrap();
+    s.set_outline(vec![leaf("SEC-0001", "资质响应", 1, &["REQ-0001", "REQ-0002"])])
+        .unwrap();
+    s.build_matrix().unwrap();
+    // 只写本包条款的响应正文（他包 REQ-0002 保持未响应）
+    write_body(&mut s, "SEC-0001", "我方为本包配备项目经理一级建造师证书，随标提交。");
+    let r = submission_readiness(&s);
+    // 他包 REQ-0002 未响应/未证明都不得阻断本包（H-5 收敛后不在视图内）
+    assert!(
+        !r.unresponded.iter().any(|i| i.requirement_id == "REQ-0002"),
+        "他包行不得进未响应清单: {:?}",
+        r.unresponded
+    );
+    assert!(
+        !r.evidence_missing.iter().any(|i| i.requirement_id == "REQ-0002"),
+        "他包行不得进缺口清单"
+    );
+    // 本包材料型否决项未绑证据 → 仍按 #241 语义走 evidence_missing（诚实面）
+    assert!(
+        r.evidence_missing.iter().any(|i| i.requirement_id == "REQ-0001"),
+        "本包缺口如实呈现（不因收敛而丢监督）"
+    );
+}
