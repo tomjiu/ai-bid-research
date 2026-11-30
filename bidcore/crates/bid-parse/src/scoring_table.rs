@@ -112,14 +112,30 @@ pub fn is_scoring_table_title(t: &str) -> bool {
     n.contains("综合评分表") && n.chars().count() <= 20
 }
 
+/// 全角数字/句点 → 半角（审计四轮 M-e）：仅映射 U+FF10–FF19 与 U+FF0E，
+/// 不动其余全角（列块结构/全角标点不受影响）。「数据不动、匹配归一」
+/// 纪律——仅在扫描瞬间归一。
+fn fullwidth_digits_to_ascii(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            '０'..='９' => char::from(b'0' + (c as u32 - 0xFF10) as u8),
+            '．' => '.',
+            _ => c,
+        })
+        .collect()
+}
+
 /// 分值+主客观 token（每行恰好一次的行锚）。返回 (分值, 是否客观)。
+/// M-e：行锚分值扫描前全角窄域归一——「３０（主观）」此前 tok=None
+/// 整张综合评分表静默产出 0 行。
 fn score_token(nfkc_line: &str) -> Option<(f64, bool)> {
     for obj_word in ["主观", "客观"] {
         let mut from = 0usize;
         while let Some(p) = nfkc_line[from..].find(obj_word) {
             let at = from + p;
             // 向前扫数字（允许空格间隔：「… 的 25.00 主观」）
-            let head = &nfkc_line[..at];
+            // M-e：扫描面先行全角窄域归一（索引自洽于归一后字符串）。
+            let head = fullwidth_digits_to_ascii(&nfkc_line[..at]);
             let mut num_end = head.len();
             while num_end > 0 {
                 let c = head[..num_end].chars().last().unwrap();
@@ -534,6 +550,36 @@ pub fn extract_scoring_table_pdf(f: &ParsedFile) -> (Vec<ScoringRow>, Vec<usize>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ---------------- 审计轮 M-e（先红后绿）：行锚分值全角归一
+
+    /// M-e 红：行锚分值全角「３０」→ score_token None（现状整张表静默
+    /// 0 行）→ 修后窄域归一命中。行锚真实形态 = 数字紧邻主客观词
+    /// （允许空格间隔——「25.00 主观」）。
+    #[test]
+    fn score_token_fullwidth_digits_parse() {
+        assert_eq!(
+            score_token("服务方案 ３０.０ 主观"),
+            Some((30.0, false)),
+            "全角分值必须可作行锚（M-e）"
+        );
+        assert_eq!(
+            score_token("评分 ２５．５ 主观"),
+            Some((25.5, false)),
+            "全角句点同归一"
+        );
+        assert_eq!(
+            score_token("履约 ２５ 客观"),
+            Some((25.0, true)),
+            "全角分值客观侧"
+        );
+        assert_eq!(
+            score_token("服务方案 30.0 主观"),
+            Some((30.0, false)),
+            "半角既有行为零位移"
+        );
+        assert_eq!(score_token("无分值 主观"), None, "无数字仍 None");
+    }
 
     fn file_with(lines: &[&str]) -> ParsedFile {
         ParsedFile {

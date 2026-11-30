@@ -419,8 +419,15 @@ fn table_key(locator: &str) -> String {
 }
 
 /// 标准分解析：纯数字格（「30」「3.5」）或「30 分」形态。
+///
+/// 审计四轮 M-e：全角数字 NFKC 归一后 parse——「３０」「３.５」此前
+/// `parse::<f64>` ASCII-only 静默丢 REQ score；归一仅作用于解析瞬间，
+/// 不动存储原文（「数据不动、匹配归一」纪律）。
 fn parse_score(cell: &str) -> Option<f64> {
+    use unicode_normalization::UnicodeNormalization;
     let t = cell.trim().trim_end_matches("分").trim();
+    let n: String = t.chars().flat_map(|c| c.nfkc()).collect();
+    let t = n.trim();
     t.parse::<f64>().ok()
 }
 
@@ -747,6 +754,18 @@ mod tests {
 
     fn cells(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
+    }
+
+    // ---------------- 审计轮 M-e（先红后绿）：全角数字归一
+
+    /// M-e 红：全角评分「３０」→ None（现状）→ 修后 NFKC 归一命中。
+    #[test]
+    fn parse_score_fullwidth_digits_parse() {
+        assert_eq!(parse_score("３０"), Some(30.0), "全角评分必须可解析（M-e）");
+        assert_eq!(parse_score("３０分"), Some(30.0), "带「分」后缀同命中");
+        assert_eq!(parse_score("３.５"), Some(3.5), "全角小数点归一");
+        assert_eq!(parse_score("30"), Some(30.0), "半角既有行为零位移");
+        assert_eq!(parse_score("良好"), None, "非数字仍 None");
     }
 
     // ---------------- #170 方案 A：chapter_ref_of
