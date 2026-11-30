@@ -160,6 +160,7 @@ $verify = Join-Path $OutDir 'verify-bid'
 if (Test-Path $verify) { Remove-Item $verify -Recurse -Force }
 Expand-Archive -Path $zip -DestinationPath $verify
 $base = Join-Path $verify 'mang-bid'
+$fileCount = (Get-ChildItem $base -Recurse -File).Count
 $sums = Get-ChildItem $base -Recurse -File | Sort-Object FullName | ForEach-Object {
     $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
     $rel = $_.FullName.Substring($base.Length + 1)
@@ -175,23 +176,6 @@ Remove-Item $stage -Recurse -Force
 
 $commit = (git -C $repo rev-parse HEAD 2>$null)
 if (-not $commit) { $commit = 'unknown' }
-$manifest = [ordered]@{
-    product   = 'mang-bid'
-    version   = $version
-    mode      = $(if ($isRelease) { 'release' } else { 'dev' })
-    commit    = $commit
-    rust      = (rustc --version)
-    files     = (Get-ChildItem $base -Recurse -File -ErrorAction SilentlyContinue).Count
-    zip       = (Split-Path $zip -Leaf)
-    zip_sha256= $zipHash
-    built_at  = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
-    signed    = $false
-    preset    = @{
-        BID_WS      = 'data\workspace（由 mang-bid.cmd 运行时填入绝对路径）'
-        BID_FS_ROOT = 'data\dropbox（同上）'
-    }
-}
-$manifest | ConvertTo-Json -Depth 5 | Set-Content (Join-Path $OutDir "build-manifest-$version.json") -Encoding utf8
 
 $mb = '{0:N1}' -f ((Get-Item $zip).Length / 1MB)
 Write-Host ""
