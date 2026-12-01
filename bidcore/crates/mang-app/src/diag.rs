@@ -41,12 +41,27 @@ fn env_nonempty(k: &str) -> bool {
 }
 
 /// key 掩码（`sk-abcdef…` → `sk-***cdef`；过短全星号）。
+///
+/// 审计四轮 H-4（2026-11-30）：按**字符**截断——字节切片 `&t[..4]`/
+/// `&t[t.len()-4..]` 在多字节字符中间即 panic（Rust 确定语义），而
+/// `llm.save` 接受任意字符串 key 原样落盘 → 下一次 `llm.status` 在
+/// IPC/UI 线程 panic，击穿「dispatch 永不 panic」契约。长度阈值同步
+/// 改按字符数（ASCII key 行为零位移）。
 fn mask_key(k: &str) -> String {
     let t = k.trim();
-    if t.len() <= 8 {
+    if t.chars().count() <= 8 {
         return "****".to_string();
     }
-    format!("{}***{}", &t[..4.min(t.len())], &t[t.len() - 4..])
+    let head: String = t.chars().take(4).collect();
+    let tail: String = t
+        .chars()
+        .rev()
+        .take(4)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    format!("{head}***{tail}")
 }
 
 fn read_llm_file(ws: &Workspace) -> Result<LlmFile, IpcError> {
@@ -284,6 +299,29 @@ pub fn fspec_status(ws: &Workspace) -> Result<Value, IpcError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 审计四轮 H-4（先红后绿）：mask_key 字节切片 panic——多字节 key
+    /// 击穿「dispatch 永不 panic」契约（llm.save 接受任意字符串 key，
+    /// 下一次 llm.status 在 IPC/UI 线程 panic → 整应用崩溃）。
+    /// 现状：`&t[..4]`/`&t[t.len()-4..]` 非字符边界 → panic（红）。
+    #[test]
+    fn mask_key_multi_byte_never_panics() {
+        let r = std::panic::catch_unwind(|| {
+            let _ = mask_key("密钥示例123456");
+        });
+        assert!(r.is_ok(), "CJK key 掩码不得 panic（H-4）");
+    }
+
+    /// H-4 绿面语义钉：边界安全 + ASCII 行为零位移 + 过短全星号。
+    #[test]
+    fn mask_key_semantics_pinned() {
+        assert_eq!(mask_key("sk-abcdef123456"), "sk-a***3456", "ASCII 既有行为");
+        assert_eq!(mask_key("short"), "****", "过短全星号");
+        assert_eq!(mask_key(" 密钥示例 "), "****", "CJK trim 后字符数 ≤ 8 全星号");
+        let m = mask_key("密钥示例1234567890123456");
+        assert!(m.contains("***"), "掩码中段仍在");
+        assert!(!m.contains("1234567890"), "不泄漏长 key 中段");
+    }
 
     fn tmp_ws(tag: &str) -> Workspace {
         let d = std::env::temp_dir().join(format!("mang-diag-test-{tag}-{}", std::process::id()));

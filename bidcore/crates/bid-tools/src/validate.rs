@@ -1365,8 +1365,17 @@ pub fn decision_consistency_findings(
             if !row.param_name.contains("工期") {
                 continue;
             }
-            let Some(days) = first_number(&row.response_value) else {
+            let Some((days, num_end)) = first_number_spanned(&row.response_value) else {
                 continue;
+            };
+            // H-6（审计四轮）：月归一——单位紧邻数字的「个月/月」按
+            // 30 天/月折算（「工期 3 个月」→ 90 天；旧实现读 3 与决策
+            // 90 天直接比 → 假 BLOCKER）。天/日原值；无单位原值（既有行为）。
+            let tail = row.response_value[num_end..].trim_start();
+            let days = if tail.starts_with("个月") || tail.starts_with('月') {
+                days * 30.0
+            } else {
+                days
             };
             if days != f64::from(dur) {
                 out.push(ValidationFinding {
@@ -1605,7 +1614,12 @@ fn conflict_label(kind: crate::check::CheckKind) -> &'static str {
 }
 
 /// 字符串首个数字（整数/小数——工期「540 天」/「18 个月」→ 540/18）。
-fn first_number(text: &str) -> Option<f64> {
+///
+/// 返回 `(值, 数字尾后字节位)`——供单位词邻接判定（[`amount_yuan`] /
+/// 工期月归一）复用同一扫描面。H-6（审计四轮，2026-11-30）：千分位
+/// 续位——`,` 后随数字视作同数（「1,250,000」读全；旧实现遇 `,` 即断
+/// 读成 1 → 决策对账假 BLOCKER 把合法项目锁死）。
+fn first_number_spanned(text: &str) -> Option<(f64, usize)> {
     let mut start: Option<usize> = None;
     let mut end = 0usize;
     for (i, c) in text.char_indices() {
@@ -1616,22 +1630,33 @@ fn first_number(text: &str) -> Option<f64> {
             end = i + c.len_utf8();
         } else if c == '.' && start.is_some() {
             end = i + 1;
+        } else if c == ','
+            && start.is_some()
+            && text[i + 1..].starts_with(|d: char| d.is_ascii_digit())
+        {
+            end = i + 1; // 千分位续位（H-6）：仅当后随数字才续——「18, 540」不粘连
         } else if start.is_some() {
             break;
         }
     }
     let s = &text[start?..end];
     let t = s.trim_end_matches('.');
-    t.parse::<f64>().ok()
+    let v = t.replace(',', "").parse::<f64>().ok()?;
+    Some((v, end))
 }
 
 /// 金额归一：首个数字 + 万/亿单位 → 元（「500 万」→ 5_000_000；
 /// 「3.5亿」→ 350_000_000；裸数字按元）。无数字 → None。
+///
+/// H-6（审计四轮）：单位词须紧邻数字（允许空白）——「报价 5 元（详见
+/// 亿级设备清单）」的「亿」与数字不邻接，不得按 5 亿计（旧实现全句
+/// 任意位置命中，误放大 1e8 → 假 BLOCKER）。
 fn amount_yuan(text: &str) -> Option<f64> {
-    let n = first_number(text)?;
-    if text.contains('亿') {
+    let (n, num_end) = first_number_spanned(text)?;
+    let tail = text[num_end..].trim_start();
+    if tail.starts_with('亿') {
         Some(n * 100_000_000.0)
-    } else if text.contains('万') {
+    } else if tail.starts_with('万') {
         Some(n * 10_000.0)
     } else {
         Some(n)

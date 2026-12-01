@@ -1038,7 +1038,16 @@ fn allocate_quotas(
             let mut floor_sum = 0u64;
             for i in 0..tracks.len() {
                 if tracks[i] == Track::Scoring {
-                    quotas[i] = (target * weights[i] * k / denom / 1000)
+                    // M-b（审计四轮）：weights 源自不可信分值（scoring_outline
+                    // score 无上限校验），病态大值下 `target * w * k` 会 u64
+                    // 溢出——debug panic / release 回绕错配额。同文件
+                    // distribute_surplus 已 saturating，此处补齐三连饱和链：
+                    // 饱和只会把病态份额压向 0 或封顶，不产生垃圾回绕值。
+                    quotas[i] = (target
+                        .saturating_mul(weights[i])
+                        .saturating_mul(k)
+                        / denom
+                        / 1000)
                         .min(u64::from(MIN_SCORING_LEAF_CHARS));
                     floor_sum += quotas[i];
                 }
@@ -2465,6 +2474,33 @@ mod tests {
         assert_eq!(quotas[0], 11_500, "10k 封顶 + 剩余按权重 3/4");
         assert_eq!(quotas[1], 4_500, "比例保底 + 剩余按权重 1/4");
         assert_eq!(quotas.iter().sum::<u64>(), 16_000, "守恒");
+    }
+
+    /// 审计四轮 M-b（先红后绿）：病态大 weights（score 无上限校验的
+    /// 不可信解析值）不得 panic——`target * weights[i] * k` 现状 u64 裸乘
+    /// 溢出（debug panic / release 回绕错配额）；同文件
+    /// distribute_surplus 已 saturating，唯此行漏。修后 saturating 链路。
+    #[test]
+    fn quota_131_degraded_huge_weights_do_not_overflow_panic() {
+        let tracks = [Track::Scoring, Track::Scoring, Track::Admin];
+        // w=1.8e14（≈ score 1.8e11 × 1000——「合同额误配进 score」级病态）
+        let weights = [180_000_000_000_000u64, 5_000, 0];
+        let counts = [1u64, 1, 2];
+        // 底价 10k+10k+1.2k = 21.2k > 16k → 退化路径；1.2e5 × 1.8e14
+        // 已超 u64 上限（1.8e19）——现状 panic（红），修后 saturating。
+        let quotas = allocate_quotas(
+            &tracks,
+            &weights,
+            &counts,
+            &flat_base_prices(&tracks, &counts),
+            16_000,
+            0,
+        );
+        assert!(
+            quotas[0] <= 10_000 && quotas[1] <= 10_000,
+            "评分叶 10k 封顶不失序（病态权重只可缩小份额，不可回绕垃圾值）: {quotas:?}"
+        );
+        assert!(quotas[2] > 0, "剩余入非评分轨（守恒面）: {quotas:?}");
     }
 
     // ------------------------------------------------ #133 A3：复杂度分带单价

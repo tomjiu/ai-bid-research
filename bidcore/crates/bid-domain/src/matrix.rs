@@ -523,11 +523,19 @@ impl DomainStore {
 
     /// 只读派生视图（get_compliance_matrix 工具面——不落库不 bump 版本，
     /// 与 build_matrix 同一派生真源；EVIDENCE 过滤：EXPIRED/SUPERSEDED 证据不计入响应面）。
+    ///
+    /// 审计四轮 H-5（2026-11-30）：条款面改用 `requirements_in_scope()`
+    /// （#316 按包收敛——与 build_matrix 真正同源；此前用全集
+    /// self.requirements，选包后其他包行混入视图，下游
+    /// submission_readiness 因他包必选项恒 NOT_RESPONDED 而提交就绪死锁）。
     pub fn matrix_view(&self) -> Vec<MatrixRow> {
         // #245：live 绑定按 tier 分流（占位 → pending 面——待补可见不清阻塞）
         let (effective, pending) = self.split_live_bindings();
         let overrides = self.matrix_overrides.clone();
-        derive_matrix_rows(&self.requirements, &effective, &pending, &self.sections, &overrides)
+        // H-5：#316 同口径——已选包 → 该包 + 共用；未选/无分包 → 全集
+        // （既有行为零位移）。
+        let scoped = self.requirements_in_scope();
+        derive_matrix_rows(&scoped, &effective, &pending, &self.sections, &overrides)
     }
 
     /// 活跃绑定按证据 tier 分流（#245 单一分流真源——build_matrix 与
@@ -625,6 +633,50 @@ mod tests {
         r.params.insert("marked_by".into(), serde_json::json!("agent"));
         r.params.insert("mandatory".into(), serde_json::json!(mandatory));
         r
+    }
+
+    /// 审计四轮 H-5（先红后绿）：matrix_view 按包收敛——与 build_matrix
+    /// 同口径（#316 requirements_in_scope）。现状 matrix_view 用全集
+    /// self.requirements：选包后视图混入其他包行（get_compliance_matrix
+    /// 展示错包行 + submission_readiness 恒 NOT_RESPONDED 死锁）。
+    #[test]
+    fn matrix_view_is_package_scoped_like_build_matrix() {
+        fn pkg_req(id: &str, category: &str, pkg: Option<&str>) -> Requirement {
+            let mut r = req(id, category);
+            if let Some(p) = pkg {
+                r.params.insert(
+                    crate::packages::REQ_PARAM_PACKAGE_ID.into(),
+                    serde_json::json!(p),
+                );
+            }
+            r
+        }
+        let mut s = DomainStore::new();
+        s.create_project("多包视图", "C-MV", "明标", "mv-key").unwrap();
+        s.upsert_file("A.docx", "招标文件", "sha-mv", 5, 1, 50, 0, ParseStatus::Ok, "")
+            .unwrap();
+        s.set_requirements(vec![
+            pkg_req("REQ-0001", "技术参数", Some("PKG-01")),
+            pkg_req("REQ-0002", "技术参数", Some("PKG-02")),
+            pkg_req("REQ-0003", "商务要求", None), // 共用条款
+        ])
+        .unwrap();
+        s.set_packages(vec![
+            crate::packages::PackageInfo::new(1, "第1包".into(), "包".into(), vec![]),
+            crate::packages::PackageInfo::new(2, "第2包".into(), "包".into(), vec![]),
+        ]);
+        // 未选包：全集（既有行为零位移）
+        assert_eq!(s.matrix_view().len(), 3, "未选包 = 全集");
+        // 选 PKG-02：视图 = 该包 + 共用（H-5——现状为全集 → 红）
+        s.select_package("PKG-02").unwrap();
+        let view = s.matrix_view();
+        let ids: Vec<&str> = view.iter().map(|r| r.requirement_id.as_str()).collect();
+        assert!(
+            !ids.contains(&"REQ-0001"),
+            "其他包行不得混入只读视图（H-5）：{ids:?}"
+        );
+        assert!(ids.contains(&"REQ-0002") && ids.contains(&"REQ-0003"), "该包+共用");
+        assert_eq!(view.len(), 2, "第2包 + 共用 = 2 行");
     }
 
     /// #276：★实质性派生面——两条写入路径（标记面 bool 都写 / 抽取面仅★写

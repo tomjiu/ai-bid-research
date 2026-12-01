@@ -44,11 +44,17 @@ fn budget_yuan_regex() -> &'static Regex {
 }
 
 /// 预算上下文元计价 → 万元值（#133 A2）。无预算上下文的任意价格 → None。
+///
+/// 审计四轮 M-e：捕获组 NFKC 归一后 parse——「３０００００」此前正则
+/// `\d`（Unicode Nd）能命中、`parse::<f64>` ASCII-only 失败 → 静默
+/// 无信号。归一仅作用于捕获瞬间（含全角逗号 → 半角，随后千分位剥离）。
 pub fn budget_yuan_wan(text: &str) -> Option<f64> {
+    use unicode_normalization::UnicodeNormalization;
     budget_yuan_regex()
         .captures(text)
         .and_then(|m| {
-            let raw = m[1].replace(',', "");
+            let raw: String = m[1].chars().flat_map(|c| c.nfkc()).collect();
+            let raw = raw.replace(',', "");
             raw.parse::<f64>().ok()
         })
         .map(|v| v / 10_000.0)

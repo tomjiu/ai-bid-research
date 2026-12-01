@@ -779,3 +779,91 @@ fn non_format_reqs_not_scanned() {
     );
     assert!(bid_tools::validate::format_docs_checklist(&s).is_empty());
 }
+
+// ================================================================ 审计四轮 H-6（先红后绿）：决策对账解析收口
+
+/// H-6 红 1：千分位报价「1,250,000 元」——first_number 遇 `,` 即断读成 1
+/// → 与决策 1,250,000 假冲突（BLOCKER）。合法写法不得被假拒。
+#[test]
+fn decision_amount_thousands_separator_is_not_fake_conflict() {
+    let mut s = store_with(
+        vec![req("REQ-0001", "商务要求", "报价条款", false)],
+        "明标",
+    );
+    s.set_param_responses(vec![bid_domain::param::ParamInput {
+        requirement_id: "REQ-0001".into(),
+        param_name: "投标总价".into(),
+        required_value: "≤130万元".into(),
+        response_value: "1,250,000 元".into(),
+        evidence_id: None,
+    }])
+    .unwrap();
+    let d = bid_tools::export::ExportDecision {
+        bid_amount: Some(1_250_000.0),
+        ..Default::default()
+    };
+    let fs = bid_tools::validate::decision_consistency_findings(&s, &d);
+    assert!(fs.is_empty(), "千分位写法不得假 BLOCKER: {fs:?}");
+}
+
+/// H-6 红 2：单位词邻接——「报价 5 元（详见亿级设备清单）」的「亿」与
+/// 数字不邻接，不得按 5 亿计（全句任意位置命中误放大 1e8）。
+#[test]
+fn decision_amount_unit_word_requires_adjacency() {
+    let mut s = store_with(
+        vec![req("REQ-0001", "商务要求", "报价条款", false)],
+        "明标",
+    );
+    s.set_param_responses(vec![bid_domain::param::ParamInput {
+        requirement_id: "REQ-0001".into(),
+        param_name: "投标总价".into(),
+        required_value: "≤10万元".into(),
+        response_value: "报价 5 元（详见亿级设备清单）".into(),
+        evidence_id: None,
+    }])
+    .unwrap();
+    let d = bid_tools::export::ExportDecision {
+        bid_amount: Some(5.0),
+        ..Default::default()
+    };
+    let fs = bid_tools::validate::decision_consistency_findings(&s, &d);
+    assert!(fs.is_empty(), "非邻接单位词不得误放大: {fs:?}");
+    // 反向钉：5 亿（邻接）≠ 决策 5 元 → 仍须真冲突（fail-closed 不软化）
+    let d8 = bid_tools::export::ExportDecision {
+        bid_amount: Some(500_000_000.0),
+        ..Default::default()
+    };
+    let fs8 = bid_tools::validate::decision_consistency_findings(&s, &d8);
+    assert_eq!(codes(&fs8), vec!["E_DECISION_CONFLICT"], "真不一致仍 BLOCKER");
+}
+
+/// H-6 红 3：工期月归一——「工期 3 个月」vs 决策 90 天：现状读 3 与 90 比
+/// → 假 BLOCKER；修后 3×30=90 对齐。
+#[test]
+fn decision_duration_months_are_normalized_to_days() {
+    let mut s = store_with(
+        vec![req("REQ-0001", "商务要求", "总工期要求", false)],
+        "明标",
+    );
+    s.set_param_responses(vec![bid_domain::param::ParamInput {
+        requirement_id: "REQ-0001".into(),
+        param_name: "总工期".into(),
+        required_value: "≤6个月".into(),
+        response_value: "工期 3 个月".into(),
+        evidence_id: None,
+    }])
+    .unwrap();
+    let d = bid_tools::export::ExportDecision {
+        duration_days: Some(90),
+        ..Default::default()
+    };
+    let fs = bid_tools::validate::decision_consistency_findings(&s, &d);
+    assert!(fs.is_empty(), "「3 个月」须按 90 天对账: {fs:?}");
+    // 反向钉：真不一致仍 BLOCKER（归一不是免检）
+    let bad = bid_tools::export::ExportDecision {
+        duration_days: Some(60),
+        ..Default::default()
+    };
+    let fs2 = bid_tools::validate::decision_consistency_findings(&s, &bad);
+    assert_eq!(codes(&fs2), vec!["E_DECISION_CONFLICT"], "真不一致仍 BLOCKER");
+}
