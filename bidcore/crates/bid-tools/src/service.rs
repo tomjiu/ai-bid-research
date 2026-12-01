@@ -910,6 +910,11 @@ mod pdf_import_quality_tests {
 pub struct BidService {
     store: DomainStore,
     parsed: Vec<ParsedFile>,
+    /// #249（audit-r4 M-a）parsed 世代号：parsed 唯一写点 import（
+    /// [`BidService::import`]）每次变更 +1——checkpoint 以此担保「gen 一致
+    /// ⇒ parsed 逐字节未变」，让 store_io 复用内容寻址名、跳过 GB 级
+    /// 序列化+哈希（大标摄取后每个写工具末尾的 auto_checkpoint 不再白付）。
+    parsed_gen: u64,
     persist: Option<crate::store_io::StoreFile>,
     /// #182 人工审核 receipt 的 HMAC 签发/验签密钥（32 字节）。
     /// 持久化工作区（open）：`<dir>/.mang/approval.key`（存在读/不存在生成
@@ -1082,6 +1087,7 @@ impl BidService {
         Self {
             store: DomainStore::new(),
             parsed: vec![],
+            parsed_gen: 0,
             persist: None,
             // #182：纯内存态——内存生成密钥不落盘（测试/嵌入方默认形态）
             approval_key: random_approval_key(),
@@ -1122,6 +1128,9 @@ impl BidService {
         Ok(Self {
             store,
             parsed,
+            // #249：恢复态 gen 从 0 起步（首次 checkpoint 全量算入缓存；
+            // parsed 后续变更必经 import 面 +1——唯一写点纪律见字段注记）
+            parsed_gen: 0,
             // #183/#189：默认围栏根 = 工作区（导入导出都锁在工作区内；
             // BID_FS_ROOT / with_fs_root 可显式声明更广的受信根）
             fs_root: Some(dir.as_ref().to_path_buf()),
@@ -1168,9 +1177,16 @@ impl BidService {
     }
 
     /// 显式落盘（幂等纯 IO——外部对账/退出前钩子用；写路径已自动 checkpoint）。
+    ///
+    /// #249：带 parsed 世代号——parsed 未变时 store_io 复用内容寻址名
+    /// （跳过 GB 级序列化+哈希）。
     pub fn checkpoint(&self) -> Result<(), crate::store_io::StoreIoError> {
         match &self.persist {
-            Some(sf) => sf.save(&self.store.to_snapshot(), &self.parsed),
+            Some(sf) => sf.save_with_gen(
+                &self.store.to_snapshot(),
+                &self.parsed,
+                Some(self.parsed_gen),
+            ),
             None => Ok(()), // 纯内存态（默认）——no-op
         }
     }
@@ -1893,6 +1909,9 @@ impl BidService {
             .map(|ws| ws.join(".mang").join("convert"));
         let report =
             import_files(&mut self.store, &mut self.parsed, &resolved, convert_dir.as_deref());
+        // #249：parsed 唯一写点——世代号 +1（后续 checkpoint 全量重算入
+        // 新缓存；缺此步会用旧名字错引旧内容——gen 与 parsed 恒同变更）
+        self.parsed_gen = self.parsed_gen.wrapping_add(1);
         self.auto_checkpoint()?;
         Ok(report)
     }

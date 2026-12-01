@@ -116,6 +116,22 @@ impl ServiceSnapshot {
 /// 存储目录句柄（`{dir}/db.json`）。
 pub struct StoreFile {
     dir: PathBuf,
+    /// #249（audit-r4 M-a）parsed 名字复用缓存：save 高频路径（每个写工具
+    /// 末尾 auto_checkpoint）在 parsed 未变（gen 命中）时跳过 GB 级
+    /// to_vec + SHA-256。gen 由调用方（service checkpoint 面）维护：
+    /// parsed 唯一写点 import_files 每次变更 +1，save 成功后记 (gen, name)
+    /// ——gen 一致即「逐字节未变」的强判据（同一 Vec 无人改动）。
+    /// RefCell：save 是 `&self`（写序不可变借用——与 #186 陈旧检测同构）。
+    parsed_cache: std::cell::RefCell<Option<ParsedNameCache>>,
+}
+
+/// #249：parsed 内容寻址名复用缓存条目。
+#[derive(Debug)]
+struct ParsedNameCache {
+    /// 调用方维护的 parsed 世代号（变更必 +1）。
+    gen: u64,
+    /// 上次 save 落盘的内容寻址名（parsed-{sha8}.json）。
+    name: String,
 }
 
 impl StoreFile {
@@ -126,7 +142,10 @@ impl StoreFile {
     }
 
     pub fn new(dir: impl AsRef<Path>) -> Self {
-        StoreFile { dir: dir.as_ref().to_path_buf() }
+        StoreFile {
+            dir: dir.as_ref().to_path_buf(),
+            parsed_cache: std::cell::RefCell::new(None),
+        }
     }
 
     pub fn path(&self) -> PathBuf {
@@ -171,14 +190,31 @@ impl StoreFile {
 
     /// 保存服务态全量（fsync + tmp + rename 原子提交；失败时原文件不动）。
     ///
-    /// 写序（#411）：
-    /// 1. parsed 序列化 → 内容寻址名 → 文件缺才落盘（不可变：同名即同容）；
-    /// 2. db.json（v2，只含 domain + parsed_ref）tmp 写盘 → sync_all → rename；
-    /// 3. rename 后父目录 fsync（unix）+ GC 未引用 parsed 文件。
-    ///
-    /// 崩溃窗口：步骤 2 前崩溃 → 旧 db.json + 旧 parsed 文件均在（不可变不覆
-    /// 写）→ 旧 pair 完整；步骤 2 后 → 新 pair 完整。无撕裂面。
+    /// 兼容入口：无世代号担保 → 永远全量重算（旧语义零变化）；增量写路径
+    /// 走 [`StoreFile::save_with_gen`]（#249 写放大收口）。
     pub fn save(&self, domain: &StoreSnapshot, parsed: &[ParsedFile]) -> Result<(), StoreIoError> {
+        self.save_with_gen(domain, parsed, None)
+    }
+
+    /// #249（audit-r4 M-a）带 parsed 世代号的 save——输入不变（gen 一致）
+    /// 时复用上次内容寻址名，跳过 GB 级序列化 + SHA-256。
+    ///
+    /// 正确性链：parsed 唯一写点 import_files 每次变更 +1 gen → gen 一致
+    /// ⇒ parsed 逐字节未变 ⇒ 序列化字节相同 ⇒ 内容寻址名相同（不可变文件
+    /// 同名即同容）。缓存命中后仍验证盘上文件在位（外部删除/隔离 → 全量
+    /// 重算重落，fail-visible——见 `save_with_stable_gen_recovers_when
+    /// _cached_file_vanishes` 钉）。
+    ///
+    /// 写序（#411）不变：
+    /// 1. parsed 内容寻址落盘（仅缺时写；缓存命中时完全跳过）；
+    /// 2. db.json v2 tmp 写盘 → sync_all → rename；
+    /// 3. 父目录 fsync + GC 未引用 parsed 文件。
+    pub fn save_with_gen(
+        &self,
+        domain: &StoreSnapshot,
+        parsed: &[ParsedFile],
+        parsed_gen: Option<u64>,
+    ) -> Result<(), StoreIoError> {
         std::fs::create_dir_all(&self.dir).map_err(StoreIoError::Io)?;
 
         // #186（AUD2-2）：写前陈旧检测——盘上 content_version 高于本内存态
@@ -200,17 +236,37 @@ impl StoreFile {
             }
         }
 
-        // ---- 1. parsed 内容寻址落盘（仅在文件缺时写入）
+        // ---- 1. parsed 内容寻址落盘（仅在文件缺时写入；#249 缓存命中则全跳）
         let parsed_ref = if parsed.is_empty() {
+            // 空面清缓存：防「空 → 非空同 gen」的假命中（防御深度——
+            // gen 单调递增本身已拒此面，双保险零成本）。
+            self.parsed_cache.borrow_mut().take();
             None
         } else {
-            let bytes = serde_json::to_vec(parsed).map_err(StoreIoError::Serialize)?;
-            let name = parsed_file_name(&bytes);
-            let ppath = self.dir.join(&name);
-            if !ppath.exists() {
-                write_fsync_atomic(&ppath, &bytes).map_err(StoreIoError::Io)?;
+            // 缓存命中：gen 一致 + 盘上文件在位 → 复用名字（跳过序列化+哈希）
+            let hit = parsed_gen.and_then(|g| {
+                self.parsed_cache
+                    .borrow()
+                    .as_ref()
+                    .filter(|c| c.gen == g)
+                    .map(|c| c.name.clone())
+            });
+            match hit.filter(|name| self.dir.join(name).exists()) {
+                Some(name) => Some(name),
+                None => {
+                    let bytes = serde_json::to_vec(parsed).map_err(StoreIoError::Serialize)?;
+                    let name = parsed_file_name(&bytes);
+                    let ppath = self.dir.join(&name);
+                    if !ppath.exists() {
+                        write_fsync_atomic(&ppath, &bytes).map_err(StoreIoError::Io)?;
+                    }
+                    if let Some(g) = parsed_gen {
+                        *self.parsed_cache.borrow_mut() =
+                            Some(ParsedNameCache { gen: g, name: name.clone() });
+                    }
+                    Some(name)
+                }
             }
-            Some(name)
         };
 
         // ---- 2. db.json v2（域面 + ref）原子提交
@@ -1103,6 +1159,130 @@ mod tests {
             b"poison-fixed-tmp",
             "固定名残骸不被唯一名写者触碰"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// **#249（audit-r4 M-a）**：parsed 未变（gen 一致）的连续 save 不得
+    /// 重做 GB 级 to_vec + SHA-256——大标摄取（导入上限 2GB）后每个写工具
+    /// （bind/draft/review/matrix/override…）末尾的 auto_checkpoint 都白付
+    /// 一次全量序列化+哈希再丢弃。
+    ///
+    /// 红存证：`save_with_gen` 方法不存在（编译红 E0599——先红）；机制钉：
+    /// 热路径计时上界（命中缓存只写 db.json，毫秒级）+ 内容寻址语义不变钉
+    /// （ref 前后一致）+ gen 变化保守全量钉（同名幂等）。
+    #[test]
+    fn save_with_stable_gen_skips_repeated_serialization() {
+        use bid_parse::{Block, BlockKind};
+        use std::time::{Duration, Instant};
+
+        let dir = std::env::temp_dir().join(format!("bid-store-genskip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sf = StoreFile::new(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut store = DomainStore::new();
+        store.create_project("缓存项目", "G-2026", "明标", "g-key").unwrap();
+
+        // 大 parsed：40k 块 × ~1.5KB 文本（序列化 ~60MB——大标摄取后常态量级）
+        let text = "投标参数正文样例块，用于模拟大标摄取后的解析产物。".repeat(48);
+        let parsed = vec![ParsedFile {
+            name: "大标.docx".into(),
+            sha256: "big1".into(),
+            pages: 1,
+            tables: 0,
+            has_text_layer: true,
+            ocr_blocks: 0,
+            blocks: (0..40_000)
+                .map(|idx| Block {
+                    idx,
+                    kind: BlockKind::Para,
+                    locator: "第三章".into(),
+                    text: text.clone(),
+                    cells: vec![],
+                })
+                .collect(),
+            parse_summary: String::new(),
+            components: vec![],
+        }];
+        let snap = store.to_snapshot();
+
+        // 冷路径：首次 save（序列化+哈希+落盘，gen=1 记入缓存）
+        sf.save_with_gen(&snap, &parsed, Some(1)).unwrap();
+        let ref_of = |sf: &StoreFile| -> String {
+            let raw = std::fs::read_to_string(sf.path()).unwrap();
+            let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            v["parsed_ref"].as_str().unwrap().to_string()
+        };
+        let ref_cold = ref_of(&sf);
+
+        // 热路径：parsed 未变（gen 仍=1）→ 必须跳过序列化+哈希
+        let t = Instant::now();
+        sf.save_with_gen(&snap, &parsed, Some(1)).unwrap();
+        let hot = t.elapsed();
+        assert!(
+            hot < Duration::from_millis(80),
+            "parsed 未变时 save 热路径须毫秒级（实测 {}ms）——重做 GB 级序列化即 #249 回归",
+            hot.as_millis()
+        );
+        // 语义钉：内容寻址名前后一致（缓存复用不改变 ref 语义）
+        assert_eq!(ref_of(&sf), ref_cold, "缓存复用不改变 parsed_ref");
+
+        // gen 变化 → 缓存失配 → 保守全量重算（同内容同名幂等，无副作用）
+        sf.save_with_gen(&snap, &parsed, Some(2)).unwrap();
+        assert_eq!(ref_of(&sf), ref_cold, "gen 失配全量重算仍得同名（不可变承诺）");
+
+        // 载回语义钉：缓存路径后的 db.json + parsed pair 完整可载
+        let (_, back) = sf.load().unwrap().unwrap();
+        assert_eq!(back.len(), 1, "parsed 载回完整");
+        assert_eq!(back[0].blocks.len(), 40_000);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #249 缓存安全钉：gen 命中但盘上 parsed 文件被外部移除（合法面——
+    /// 目录外拷贝/杀毒隔离）→ 不得复用悬空名字，须重算重落（fail-visible）。
+    #[test]
+    fn save_with_stable_gen_recovers_when_cached_file_vanishes() {
+        use bid_parse::{Block, BlockKind};
+
+        let dir = std::env::temp_dir().join(format!("bid-store-genvanish-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sf = StoreFile::new(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut store = DomainStore::new();
+        store.create_project("文件蒸发项目", "V-2026", "明标", "v-key").unwrap();
+
+        let parsed = vec![ParsedFile {
+            name: "A.docx".into(),
+            sha256: "vv1".into(),
+            pages: 1,
+            tables: 0,
+            has_text_layer: true,
+            ocr_blocks: 0,
+            blocks: vec![Block {
+                idx: 0,
+                kind: BlockKind::Para,
+                locator: "第三章".into(),
+                text: "内容".into(),
+                cells: vec![],
+            }],
+            parse_summary: String::new(),
+            components: vec![],
+        }];
+        let snap = store.to_snapshot();
+
+        // 冷路径（记录缓存）→ 外部删除 parsed 文件 → 热路径必须感知缺失
+        sf.save_with_gen(&snap, &parsed, Some(7)).unwrap();
+        let raw = std::fs::read_to_string(sf.path()).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let name = v["parsed_ref"].as_str().unwrap().to_string();
+        std::fs::remove_file(dir.join(&name)).unwrap();
+
+        sf.save_with_gen(&snap, &parsed, Some(7)).unwrap();
+        // 悬空缓存不得沿用：文件须重落、db 引用有效、载回完整
+        assert!(dir.join(&name).exists(), "parsed 文件蒸发后须重落（不得悬空引用）");
+        let (_, back) = sf.load().unwrap().unwrap();
+        assert_eq!(back.len(), 1, "重落后载回完整");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

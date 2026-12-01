@@ -103,7 +103,13 @@ pub struct ParamInput {
 ///
 /// 代价（如实登记，非放松）：「率」会网进功率/效率等大者优参数族 → 同样
 /// 入不可比（人工裁决）——方向不可知时诚实优先，宁可不判，不判错。
-const DIRECTION_SENSITIVE: [&str; 6] = ["响应", "时间", "率", "噪声", "报价", "费用"];
+const DIRECTION_SENSITIVE: [&str; 14] = [
+    "响应", "时间", "率", "噪声", "报价", "费用",
+    // #251-1（audit-r4 M-c）：上界型参数词面——「人员配置不超过 5 人」
+    // 超限响应曾按大者优洗成正偏离（实为超限违约）——进守卫人工裁决。
+    // 同族收敛面：不超过/不高于/不大于/不多于/上限/至多/以内/≤。
+    "不超过", "不高于", "不大于", "不多于", "上限", "至多", "以内", "≤",
+];
 
 /// 方向敏感判定（确定性：固定词表 contains，无外部态）。
 fn direction_sensitive(param_name: &str, required: &str) -> bool {
@@ -178,13 +184,25 @@ fn extract_number(s: &str) -> Option<f64> {
     // 首个 ASCII 数字的位置（全角数字不在容忍面——招标参数表罕见，不扩）
     let start = s.find(|c: char| c.is_ascii_digit())?;
     let bytes = s.as_bytes();
+    // #251-2（audit-r4 M-c）：负号保留（温度/电压族）——首个数字紧邻的
+    // '-' 且其前字符非 ASCII 字母数字时计入收集段（「-20℃」「不高于-20」
+    // 收负号；「USB-3.0」字母紧邻的连字符是型号面，不收——防误伤）。其前
+    // 字符必非数字（否则 find 已先命中那个数字），故只需挡字母数字。
+    let signed_start = if start > 0
+        && bytes[start - 1] == b'-'
+        && (start < 2 || !bytes[start - 2].is_ascii_alphanumeric())
+    {
+        start - 1
+    } else {
+        start
+    };
     let mut end = start;
     while end < bytes.len()
         && (bytes[end].is_ascii_digit() || bytes[end] == b',' || bytes[end] == b'.')
     {
         end += 1;
     }
-    let run = &s[start..end];
+    let run = &s[signed_start..end];
     let mut value: f64 = run.replace(',', "").parse().ok()?;
     // 「万」紧邻判定：收集段终止后的下一个字符（end 是新字符的起点——
     // 收集段全 ASCII，边界必然合法）
@@ -605,6 +623,95 @@ mod tests {
             derive_deviation("响应时间", "≤4小时", "满足要求"),
             Deviation::None,
             "「满足」是显式语义标记，不受方向词面影响"
+        );
+    }
+
+    /// **#251-1（audit-r4 M-c）**：上界型参数（不超过/不高于/上限/≤）超限
+    /// 响应曾按「大=优」默认口径洗成**正偏离**（超限是违约不是优势）——
+    /// 上界词面必须进方向守卫（诚实入不可比，人工裁决）；等值先于守卫、
+    /// 未命中词面的大者优主流族零扰动。
+    #[test]
+    fn upper_bound_params_go_incomparable() {
+        // 审计原例：「人员配置不超过 5 人」response=8 人——超限违约
+        assert_eq!(
+            derive_deviation("人员配置", "人员配置不超过 5 人", "8 人"),
+            Deviation::Incomparable,
+            "上界词面命中守卫——超限响应不得判正偏离"
+        );
+        // 词面族逐面：不高于 / 上限 / ≤ / 不多于 / 以内
+        assert_eq!(
+            derive_deviation("出口带宽", "上限 100Mbps", "150Mbps"),
+            Deviation::Incomparable
+        );
+        assert_eq!(
+            derive_deviation("整机尺寸", "不高于 2.0米", "2.5米"),
+            Deviation::Incomparable
+        );
+        assert_eq!(
+            derive_deviation("投标保证金", "不多于 80万元", "100万元"),
+            Deviation::Incomparable
+        );
+        assert_eq!(
+            derive_deviation("维护窗口", "以内 4小时", "以内 6小时"),
+            Deviation::Incomparable
+        );
+        assert_eq!(
+            derive_deviation("缓存容量", "≤50GB", "60GB"),
+            Deviation::Incomparable
+        );
+        // 等值先于守卫：恰好等于上界 → 无偏离（方向无关）
+        assert_eq!(
+            derive_deviation("人员配置", "不超过 5 人", "5 人"),
+            Deviation::None
+        );
+        // 词面在 param_name 同样生效（守卫身份面双入口）
+        assert_eq!(
+            derive_deviation("人数上限", "5 人", "8 人"),
+            Deviation::Incomparable
+        );
+        // 未命中上界词面的大者优主流族零扰动
+        assert_eq!(
+            derive_deviation("存储容量", "≥100GB", "120GB"),
+            Deviation::Positive
+        );
+        assert_eq!(
+            derive_deviation("存储容量", "100GB", "60GB"),
+            Deviation::Negative
+        );
+    }
+
+    /// **#251-2（audit-r4 M-c）**：负号保留——温度/电压族负值比较方向曾
+    /// 反转（'-' 不在收集面：-20 vs -10 提取成 20 vs 10 → 正偏离，实为低于
+    /// 下限的负偏离）。
+    #[test]
+    fn negative_numbers_keep_sign() {
+        // 审计原例：工作温度 -20℃（要求 -10℃）——低于下限
+        assert_eq!(
+            derive_deviation("工作温度", "-10℃", "-20℃"),
+            Deviation::Negative,
+            "负号保留：-20 < -10（低于下限）→ 负偏离；丢负号曾反转判 Positive"
+        );
+        // 高于下限（更暖）→ 正偏离（数值大=优口径未受守卫影响——
+        // 「工作温度」不含方向敏感词面）
+        assert_eq!(
+            derive_deviation("工作温度", "-10℃", "-5℃"),
+            Deviation::Positive
+        );
+        // 等值（同温）→ 无偏离
+        assert_eq!(
+            derive_deviation("工作温度", "-10℃", "-10℃"),
+            Deviation::None
+        );
+        // 「万」与负号复合：-100万 → -1000000（负值单位换算不截断符号）
+        assert_eq!(
+            derive_deviation("低温指标", "-100万单位", "-50万单位"),
+            Deviation::Positive
+        );
+        // 型号面防误伤钉：字母紧邻的连字符（USB-3.0）不是负号——
+        // 两侧同口径提取 3.0 等值 → 无偏离
+        assert_eq!(
+            derive_deviation("接口规格", "USB-3.0", "USB-3.0"),
+            Deviation::None
         );
     }
 
